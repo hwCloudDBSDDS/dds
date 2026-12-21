@@ -28,6 +28,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include "mongo/base/status.h"
 #include "mongo/base/status_with.h"
 
@@ -54,6 +56,15 @@ namespace oploghack {
  * mixed within one table; moving a table between encodings requires the startup migration.
  */
 enum class OplogKeyVersion : int { kV1 = 1, kV2 = 2 };
+
+/**
+ * Highest seconds value encodable by kV2. Kept exactly equal to LogicalClock::kMaxUnsignedSecs so
+ * the encoding is never wider than the clock that feeds it: a wider encoding would accept seconds
+ * the clock refuses to mint. The two constants live in different directories (storage vs db), so
+ * the static_assert pinning their equality belongs at the slice 4 wiring site, which includes
+ * both headers.
+ */
+constexpr uint32_t kV2MaxSecs = 0xFFFFFFFEu;
 
 /**
  * Converts Timestamp to a RecordId in an unspecified manor that is safe to use as the key to

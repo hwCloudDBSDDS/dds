@@ -80,12 +80,12 @@ TEST(OplogKeyVersion, V2OrderingIsMonotonicAcross2038Boundary) {
 
 TEST(OplogKeyVersion, V2RoundTripsBoundaryTimestamps) {
     const std::vector<Timestamp> cases = {
-        {0, 0},
         {0, kInt32Max},
         {kInt32Max, 0},
         {kSecs2038, 0},
         {kSecs2038, 5},
-        {0xFFFFFFFEu, kInt32Max - 1u},
+        {kV2MaxSecs, kInt32Max - 1u},
+        {kV2MaxSecs, kInt32Max},
     };
 
     for (const auto& ts : cases) {
@@ -95,6 +95,18 @@ TEST(OplogKeyVersion, V2RoundTripsBoundaryTimestamps) {
         ASSERT_EQUALS(ts.getSecs(), decoded.getSecs());
         ASSERT_EQUALS(ts.getInc(), decoded.getInc());
     }
+}
+
+TEST(OplogKeyVersion, V2ZeroTimestampYieldsNullRecordId) {
+    // A (0, 0) v2 key reprs to 0, which is the Null RecordId (kNullRepr), not a distinct "zero"
+    // key. Pre-existing quirk inherited from the packed-int64 repr; called out explicitly so the
+    // roundtrip above is not mistaken for ordinary encoding behavior.
+    const auto key = keyForOptime(Timestamp(0, 0), OplogKeyVersion::kV2);
+    ASSERT_OK(key.getStatus());
+    ASSERT_TRUE(key.getValue().isNull());
+    const auto decoded = oplogKeyToOptime(key.getValue(), OplogKeyVersion::kV2);
+    ASSERT_EQUALS(0u, decoded.getSecs());
+    ASSERT_EQUALS(0u, decoded.getInc());
 }
 
 TEST(OplogKeyVersion, V2RoundTripsViaExtractKey) {
@@ -113,9 +125,10 @@ TEST(OplogKeyVersion, V2RejectsIncAboveSignedInt32Max) {
     ASSERT_EQUALS(ErrorCodes::BadValue, key.getStatus().code());
 }
 
-TEST(OplogKeyVersion, V2RejectsFinalRepresentableKey) {
-    // (UINT32_MAX, INT32_MAX) packs to RecordId::max() and must be refused.
-    const auto key = keyForOptime(Timestamp(0xFFFFFFFFu, kInt32Max), OplogKeyVersion::kV2);
+TEST(OplogKeyVersion, V2RejectsSecsAboveClockCap) {
+    // secs beyond kV2MaxSecs (== LogicalClock::kMaxUnsignedSecs) must be refused: the encoding is
+    // exactly as wide as the clock, never wider.
+    const auto key = keyForOptime(Timestamp(kV2MaxSecs + 1u, kInt32Max), OplogKeyVersion::kV2);
     ASSERT_FALSE(key.isOK());
     ASSERT_EQUALS(ErrorCodes::BadValue, key.getStatus().code());
 }

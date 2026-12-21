@@ -27,8 +27,6 @@
  *    it in the license file.
  */
 
-#define MONGO_LOG_DEFAULT_COMPONENT ::mongo::logger::LogComponent::kStorage
-
 #include "mongo/db/storage/oplog_hack.h"
 
 #include <limits>
@@ -39,7 +37,6 @@
 #include "mongo/db/record_id.h"
 #include "mongo/util/assert_util.h"
 #include "mongo/util/debug_util.h"
-#include "mongo/util/log.h"
 #include "mongo/util/str.h"
 
 namespace mongo {
@@ -49,8 +46,8 @@ namespace {
 
 RecordId makeOplogKeyV2(uint32_t secs, uint32_t inc) {
     invariant(inc <= uint32_t(std::numeric_limits<int32_t>::max()));
-    return RecordId(
-        static_cast<int64_t>((uint64_t(secs) << 31) | uint32_t(inc & 0x7FFFFFFFu)));
+    // The invariant above already bounds inc to 31 bits, so no mask is needed here.
+    return RecordId(static_cast<int64_t>((uint64_t(secs) << 31) | inc));
 }
 
 }  // namespace
@@ -92,10 +89,16 @@ StatusWith<RecordId> keyForOptime(const Timestamp& opTime, OplogKeyVersion versi
     if (opTime.getInc() > uint32_t(std::numeric_limits<int32_t>::max()))
         return StatusWith<RecordId>(ErrorCodes::BadValue, "ts inc too high");
 
+    // The encoding must be exactly as wide as the clock: kV2MaxSecs equals
+    // LogicalClock::kMaxUnsignedSecs, so v2 never accepts a second the clock refuses to mint.
+    if (opTime.getSecs() > kV2MaxSecs)
+        return StatusWith<RecordId>(ErrorCodes::BadValue, "ts secs too high");
+
     const RecordId out = makeOplogKeyV2(opTime.getSecs(), opTime.getInc());
     if (out <= RecordId::min())
         return StatusWith<RecordId>(ErrorCodes::BadValue, "ts too low");
-    // Rejects the final representable key (secs=UINT32_MAX with max inc == RecordId::max()).
+    // Defensive only: v2 keys are non-negative and top out at 0x7FFFFFFF_7FFFFFFF, far below
+    // RecordId::max() (LLONG_MAX), so this bound is unreachable in v2. Kept symmetric with v1.
     if (out >= RecordId::max())
         return StatusWith<RecordId>(ErrorCodes::BadValue, "ts too high");
 
@@ -103,6 +106,9 @@ StatusWith<RecordId> keyForOptime(const Timestamp& opTime, OplogKeyVersion versi
 }
 
 Timestamp oplogKeyToOptime(RecordId key, OplogKeyVersion version) {
+    // Every v1/v2 key is non-negative; a negative repr means a Null/Invalid RecordId or an
+    // uninitialized cursor value reached here, which is a caller bug.
+    invariant(key.repr() >= 0);
     const uint64_t repr = static_cast<uint64_t>(key.repr());
     switch (version) {
         case OplogKeyVersion::kV1:
@@ -112,8 +118,11 @@ Timestamp oplogKeyToOptime(RecordId key, OplogKeyVersion version) {
                              static_cast<uint32_t>(repr & 0x7FFFFFFFu));
     }
 
-    severe() << "Unknown oplog key encoding version: " << static_cast<int>(version);
-    fassertFailed(40801);
+    // Thrown, not fassert: fassert aborts in this tree, and an unknown encoding version must
+    // stay a catchable, testable error.
+    uassert(40801,
+            str::stream() << "Unknown oplog key encoding version: " << static_cast<int>(version),
+            false);
 }
 
 /**

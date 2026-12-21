@@ -136,7 +136,10 @@ LogicalTime LogicalClock::reserveTicks(uint64_t nTicks) {
         log() << "Exceeded maximum allowable increment value within one second. Moving clusterTime "
                  "forward to the next second.";
 
-        // Move time forward to the next second
+        // Move time forward to the next second. This +1 is unsigned and only stays overflow-free
+        // because kMaxUnsignedSecs caps _clusterTime below 0xFFFFFFFF; a ceiling of 0xFFFFFFFF
+        // would let (0xFFFFFFFF, k) + 1 wrap to (0, 0) here and silently mint a 1970 cluster
+        // time. See kMaxUnsignedSecs.
         clusterTime = LogicalTime(Timestamp(clusterTime.asTimestamp().getSecs() + 1, 0));
     }
 
