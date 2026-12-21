@@ -222,6 +222,15 @@ public:
     virtual bool isEphemeral() const = 0;
 
     /**
+     * F001 slice 4: the key encoding of the local oplog store, as resolved by the engine during
+     * construction. The kV1 default keeps the logical clock at the conservative 2038 ceiling;
+     * WiredTiger overrides with its startup migration's result.
+     */
+    virtual oploghack::OplogKeyVersion oplogKeyVersion() const {
+        return oploghack::OplogKeyVersion::kV1;
+    }
+
+    /**
      * This must not change over the lifetime of the engine.
      */
     virtual bool supportsDocLocking() const = 0;

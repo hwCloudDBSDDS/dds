@@ -593,6 +593,10 @@ bool KVStorageEngine::isEphemeral() const {
     return _engine->isEphemeral();
 }
 
+oploghack::OplogKeyVersion KVStorageEngine::oplogKeyVersion() const {
+    return _engine->oplogKeyVersion();
+}
+
 SnapshotManager* KVStorageEngine::getSnapshotManager() const {
     return _engine->getSnapshotManager();
 }

@@ -834,10 +834,10 @@ void setUpReplication(ServiceContext* serviceContext) {
     // local oplog table is (now) key-encoding v2. WiredTiger resolved the encoding during
     // initializeStorageEngine -- before any clock existed -- so this is the first point
     // where both facts are available, and everything that can ingest a 2038+ time into the
-    // clock (replica set recovery, advanceClusterTime, oplog minting) is constructed
-    // below. A plain restart never reaches repl::createOplog, so the engine-resolved
-    // encoding is the only signal here; engines without an opinion report v1 and the
-    // ceiling stays at the conservative 2038 value.
+    // clock (replica set recovery, advanceClusterTime, oplog minting) runs below. A plain
+    // restart never reaches repl::createOplog, so the engine-resolved encoding is the only
+    // signal here; engines without an opinion report v1 and the ceiling stays at the
+    // conservative 2038 value.
     if (auto* const storageEngine = serviceContext->getStorageEngine()) {
         if (storageEngine->oplogKeyVersion() == oploghack::OplogKeyVersion::kV2) {
             LogicalClock::get(serviceContext)

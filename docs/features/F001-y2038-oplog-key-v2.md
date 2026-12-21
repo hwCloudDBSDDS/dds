@@ -155,7 +155,7 @@ drop/renameCollection 同样暴露），不属本模块可修；**运维含义�
   切片 2 已版本化）。
 - **capped 配置**：由 catalog CollectionOptions 驱动，WT 表配置随元数据整体迁移。
 
-## Slice 4：时钟天花板接线（2026-12-22 随稿；round 4 补重启路径）
+## Slice 4：时钟天花板接线（2026-12-22 随稿；round 4 补重启路径，round 5 补 KVEngine→StorageEngine 转发链）
 
 切片 1 的策略默认值 `_maxSupportedSecs = kMaxSignedInt`（2038 上限，保护 v1 表）在本地
 oplog 表确认为 v2 后抬升。
@@ -168,12 +168,14 @@ oplog 表确认为 v2 后抬升。
 cluster time 会撞 40484。round 3"全部启动路径经 createOplog"的说法**错误**，round 4
 更正并补第三条抬升线：
 
-- **static_assert 接线**（切片 1 既有约定）：`oplog.cpp`——唯一同时消费
-  `oploghack::kV2MaxSecs` 与 `LogicalClock::kMaxUnsignedSecs` 的 TU，编译期钉死等宽。
+- **static_assert 接线**（切片 1 既有约定）：`oplog.cpp`——唯一 `static_assert`
+  `oploghack::kV2MaxSecs` 与 `LogicalClock::kMaxUnsignedSecs` 相等的 TU，编译期钉死等宽
+  （`db.cpp` 现亦双头消费两常量，但不重复断言）。
 - **抬升点 3 处**：
   1. **`db.cpp` mongoDbMain（`LogicalClock::set` 之后、repl coordinator 构造之前）**：
-     `StorageEngine::oplogKeyVersion()` 新虚访问器（默认 kV1；WiredTiger 覆写，返回
-     构造期 `migrateOplogKeyVersions` 的解析结果，存 `_oplogKeyVersion` 成员）== kV2 →
+     `StorageEngine::oplogKeyVersion()` 新虚访问器（默认 kV1；`KVStorageEngine` 转发到其
+     `KVEngine`——WiredTiger 覆写，返回构造期 `migrateOplogKeyVersions` 的解析结果，存
+     `_oplogKeyVersion` 成员；MMAPv1 等直系子类继承默认）== kV2 →
      `setMaxSupportedSecs(kMaxUnsignedSecs)`。**覆盖正常重启**。顺序 citation 链：
      `db.cpp:334` initializeStorageEngine（迁移+解析，此时时钟尚不存在，只能存成员）→
      `db.cpp:829-830` LogicalClock::set → 本抬升行 → `:832+` repl coordinator / 恢复 /
@@ -185,13 +187,14 @@ cluster time 会撞 40484。round 3"全部启动路径经 createOplog"的说法*
      部署 / initial sync 兜底建表 / ephemeral（迁移模块对 ephemeral 门控关闭）。
 - **保持保守的情形（=升级前行为，无损）**：v1 表（迁移软拒绝：磁盘不足/索引守卫/负
   key）→ 引擎报告 kV1 不抬升，40482/40483/40484 闸维持；孤儿/无 oplog → kV1；非 WT
-  引擎（基类默认 kV1）→ 不抬升；时钟判空（理论上不可达：`:830` 先于本行 set）→ 保守跳过。
+  引擎（基类默认 kV1）→ 不抬升；引擎判空（理论上不可达：`initializeStorageEngine` 先于
+  本函数）→ 保守跳过。
 - **时序不变量**：抬升先于一切 clock 入账——重启路径由构造顺序保证（抬升点 1 的
   citation 链）；createOplog 路径在尾部回放之前。
 - **测试钉码**（评审 m5 + m6）：T11 三处 `ASSERT_THROWS_CODE` 39992/39992/39993（实码
-  落点 `wiredtiger_oplog_migration.cpp:497`/`:505`/`:512`；round 4 评审认账撤回其
-  39990 备忘口径）；m6 补两测——`FassertsWhenCatalogTableAbsent` → 39990（`:428`）、
-  `FassertsOnExtraMarkerTable` → 39991（`:459`）。四个 fail-closed 码全部有测。
+  落点 `wiredtiger_oplog_migration.cpp:500`/`:508`/`:515`；round 4 评审认账撤回其
+  39990 备忘口径）；m6 补两测——`FassertsWhenCatalogTableAbsent` → 39990（`:431`）、
+  `FassertsOnExtraMarkerTable` → 39991（`:462`）。四个 fail-closed 码全部有测。
 - **m7（评审标记可选，未做）**：S1 路径 drop staging 前先 open final cursor，给无
   journal 的 W5 残余留一份可手工抢救的副本。
 
@@ -221,8 +224,9 @@ AC-S4（随稿新增；round 4 修订）：
       （`ASSERT_THROWS_CODE`，`unittest.h:138`），四码全覆盖。
 - [ ] AC-S4-4 include 扫描：`oplog.cpp` +`oplog_hack.h`；`db.cpp` +`oplog_hack.h`；
       `storage_engine.h` +`oplog_hack.h`；`wiredtiger_kv_engine.h` +`oplog_hack.h`；
-      `wiredtiger_oplog_migration.h` +`oplog_hack.h`——全为 storage 同层或上层消费，
-      无 storage→db 反向 include（`oplog_hack.h` 不含任何 db 头）。
+      `wiredtiger_oplog_migration.h` +`oplog_hack.h`；`kv_engine.h` / `kv_storage_engine.h`
+      经 `record_store.h` 传递含 `oplog_hack.h`（无新 include）——全为 storage 同层或上层
+      消费，无 storage→db 反向 include（`oplog_hack.h` 不含任何 db 头）。
 
 ## Acceptance Criteria
 
@@ -251,7 +255,7 @@ AC-S4（随稿新增；round 4 修订）：
 - 切片 1 编码权威（`oplog_hack.h` kV1/kV2、`kV2MaxSecs`）——已合。
 - 切片 2 分派层（`loadOplogKeyVersion` 39998 闸、双向 helper）——已合。
 - `kV2MaxSecs == kMaxUnsignedSecs` static_assert —— 已于 slice 4 接线（`oplog.cpp`，
-  双常量的唯一同 TU）。
+  唯一 `static_assert` 两常量的 TU）。
 
 ## Risk
 
@@ -315,3 +319,29 @@ AC-S4（随稿新增；round 4 修订）：
   `db.cpp` 时钟创建后抬升（顺序链 `db.cpp:334`→`:829-830`→抬升→`:832+` 闭环）；外部
   条件加 mongod 级 2038+ 重启测试。m7（S1 先 open final 再 drop staging）评审标记
   可选，本轮不做。
+- **2026-12-22 round 5（slice 4 fixup `297feff2f0` 复审退回处理 @宪宪_claude，fixup）**：
+  R1【Blocking·编译】`WiredTigerKVEngine::oplogKeyVersion` 的 `override` 覆写空气——4.0
+  两层架构里其父类 `KVEngine`（`kv_engine.h:53`）是无基类独立类，不在 `StorageEngine`
+  继承树上，ill-formed；R2【Blocking·功能】同根因——`getStorageEngine()` 在 WT 下的动态
+  类型是 `KVStorageEngine final : public StorageEngine`（`kv_storage_engine.h:70`），不
+  转发则 db.cpp 抬升线永远拿到 `StorageEngine` 基类默认 kV1（死代码，重启缺口原样开着）。
+  修法沿树内 `isEphemeral()` 转发模式四点：`KVEngine` 加默认 kV1 虚函数（DevNull/
+  EphemeralForTest/Mobile 继承；类型经 `record_store.h:39` 传递可用，无新 include）→
+  `KVStorageEngine` 声明 + 转发定义（`return _engine->oplogKeyVersion()`，与
+  `:592-594 isEphemeral()` 同形）→ WiredTiger `override` 不动（此时合法）→ MMAPv1 等
+  `StorageEngine` 直系子类继承基类默认。m8：测试 helper `runMigration()` 改返回值 +
+  五处 `ASSERT_EQUALS` 钉死返回映射（fresh/软拒绝/孤儿→kV1；迁移成功/S2 完成→kV2），
+  两侧 `static_cast<int>`（树内既有写法）：`ComparisonAssertion` 失败分支**无条件编译**
+  `os << a`（`unittest.h:563-566`），`OplogKeyVersion` 是 `enum class` 无 `operator<<`，
+  直接传 enum 即硬编译错（作者自查抓住，评审指令未含此点）。
+  nit 五条：文档行号改齐 HEAD（`:431`/`:462`/`:500`/`:508`/`:515`）、"时钟判空"改
+  "引擎判空"、db.cpp 注释 "is constructed below" 改 "runs below"（`ReplicationRecovery
+  Impl` 于 `:814` 构造在时钟之上，仅 recover 靠后）、"唯一双头消费 TU"改"唯一
+  static_assert TU"（`oplog.cpp` 代码注释同步）、AC-S4-4 include 清单加 `kv_engine.h`/
+  `kv_storage_engine.h`。编译级验证尝试结果：本机工具链存在（MSVC 14.16 = VS2017
+  BuildTools，MongoDB 4.0 Windows 官方链）且已跑通选项/INCLUDE，但 `/Zs` 死于
+  scons 生成头（首个 `mongo/base/error_codes.h`——源树只有 `.tpl`，生成器要 Cheetah，
+  本机 Python 为 embed 发行版无 pip 装不了）→ TU 级编译验证不可行，属"跑一次 scons
+  configure"的范畴，维持在外部条件清单 #1；R1/R2 修复的正确性由继承链静态核实承重
+  （`KVEngine` 现有虚函数、`KVStorageEngine` override 对准 `StorageEngine` 基类、
+  转发一行与 `isEphemeral` 同形、其余 KVEngine/MMAPv1 继承默认零行为变化）。

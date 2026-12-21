@@ -602,7 +602,8 @@ long long getNewOplogSizeBytes(OperationContext* opCtx, const ReplSettings& repl
 
 // The v2 key encoding and the clock ceiling are defined in different directories (storage
 // vs db); pin their equality at the wiring site -- this translation unit is the one that
-// consumes both constants (see oplog_hack.h, kV2MaxSecs).
+// static_asserts both constants (db.cpp also consumes both for the clock raise; see
+// oplog_hack.h, kV2MaxSecs).
 static_assert(oploghack::kV2MaxSecs == LogicalClock::kMaxUnsignedSecs,
               "oplog key encoding v2 must be exactly as wide as the logical clock ceiling");
 

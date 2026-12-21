@@ -229,8 +229,8 @@ protected:
         return keys;
     }
 
-    void runMigration() {
-        migrateOplogKeyVersions(_conn, _dbpath->path().string());
+    OplogKeyVersion runMigration() {
+        return migrateOplogKeyVersions(_conn, _dbpath->path().string());
     }
 
     bool stagingExists() {
@@ -250,7 +250,7 @@ private:
 
 // T1 / NOOP: a fresh dbpath has neither catalog nor oplog tables; migration is a no-op.
 TEST(WiredTigerMigrationTest, FreshDeploymentDoesNothing) {
-    runMigration();
+    ASSERT_EQUALS(static_cast<int>(OplogKeyVersion::kV1), static_cast<int>(runMigration()));
     ASSERT_EQUALS(-1, readVersion(kFinalUri));
     ASSERT(!stagingExists());
 }
@@ -271,7 +271,7 @@ TEST(WiredTigerMigrationTest, MigratesV1TableToV2) {
     }
 
     const std::string configBefore = readConfig(kFinalUri);
-    runMigration();
+    ASSERT_EQUALS(static_cast<int>(OplogKeyVersion::kV2), static_cast<int>(runMigration()));
 
     ASSERT_EQUALS(static_cast<int>(OplogKeyVersion::kV2), readVersion(kFinalUri));
     ASSERT(!stagingExists());
@@ -351,7 +351,7 @@ TEST(WiredTigerMigrationTest, CompletesInterruptedRename) {
     // ...and the drop already committed (W4).
     invariantWTOK(_session->drop(_session, kFinalUri, "remove_files=true"));
 
-    runMigration();
+    ASSERT_EQUALS(static_cast<int>(OplogKeyVersion::kV2), static_cast<int>(runMigration()));
 
     ASSERT_EQUALS(static_cast<int>(OplogKeyVersion::kV2), readVersion(kFinalUri));
     ASSERT(!stagingExists());
@@ -384,7 +384,7 @@ TEST(WiredTigerMigrationTest, SkipsOrphanMarkerTable) {
     createTable(kFinalUri, 1);
     insertEntry(kFinalUri, OplogKeyVersion::kV1, makeOplogTs(0), makeOplogDoc(makeOplogTs(0)));
 
-    runMigration();
+    ASSERT_EQUALS(static_cast<int>(OplogKeyVersion::kV1), static_cast<int>(runMigration()));
 
     ASSERT_EQUALS(static_cast<int>(OplogKeyVersion::kV1), readVersion(kFinalUri));
     ASSERT(!stagingExists());
@@ -417,7 +417,7 @@ TEST(WiredTigerMigrationTest, SoftRefusesNegativeKey) {
     createTable(kFinalUri, 1);
     insertRawKey(kFinalUri, -1, makeOplogDoc(makeOplogTs(0)));
 
-    runMigration();
+    ASSERT_EQUALS(static_cast<int>(OplogKeyVersion::kV1), static_cast<int>(runMigration()));
 
     ASSERT_EQUALS(static_cast<int>(OplogKeyVersion::kV1), readVersion(kFinalUri));
     ASSERT(!stagingExists());
