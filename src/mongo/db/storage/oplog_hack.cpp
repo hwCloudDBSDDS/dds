@@ -37,7 +37,7 @@
 #include "mongo/db/record_id.h"
 #include "mongo/util/assert_util.h"
 #include "mongo/util/debug_util.h"
-#include "mongo/util/str.h"
+#include "mongo/util/mongoutils/str.h"
 
 namespace mongo {
 namespace oploghack {
