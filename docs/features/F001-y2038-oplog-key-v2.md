@@ -6,9 +6,9 @@ doc_kind: design
 created: 2026-12-22
 ---
 
-# F001: Y2038 Oplog Key v2（切片 3：迁移状态机设计）
+# F001: Y2038 Oplog Key v2（全四切片：编码 / 分派 / 迁移状态机 / 时钟天花板）
 
-> Status: **slice 3 关闭**（round 3 复审放行 9/9；fixup 现 HEAD `d203e541`）；slice 4 时钟天花板接线随稿 | Owner: 宪宪_claude (cat-g52n4uq6) | Reviewer: 宪宪_review (cat-h4330yzw)
+> Status: **F001 四切片全关**（round 6 复审放行；HEAD `2efe5765d7`）——剩余全部为外部条件清单四条 + OQ-1，Decision Packet 已上浮 co-creator | Owner: 宪宪_claude (cat-g52n4uq6) | Reviewer: 宪宪_review (cat-h4330yzw)
 > 分支 `feature/y2038-oplog-key-v2`；全分支 author 已重写为 DutXxw（SHA 映射见修订记录 round 3）
 
 ## Why
@@ -214,15 +214,15 @@ cluster time 会撞 40484。round 3"全部启动路径经 createOplog"的说法*
    2038+ Timestamp → 重启不得 40482/40483/40484。
 4. **OQ-1（co-creator）**：v2→v1 降级迁移是否入范围——slice 4 交付时一并上浮。
 
-AC-S4（随稿新增；round 4 修订）：
+AC-S4（随稿新增；round 4 修订；round 6 复审勾选——静态/结构级验收，运行时验证仍受外部条件清单门控，不构成 merge 前置豁免）：
 
-- [ ] AC-S4-1 static_assert 等宽钉死在 `oplog.cpp`（编译期成立即过；两常量分属
+- [x] AC-S4-1 static_assert 等宽钉死在 `oplog.cpp`（编译期成立即过；两常量分属
       storage/db 两目录、本 TU 为唯一双头文件消费点的标注已在注释）。
-- [ ] AC-S4-2 抬升点恰 3 处（db.cpp 时钟创建后 / createOplog 既有表 / createOplog 新
+- [x] AC-S4-2 抬升点恰 3 处（db.cpp 时钟创建后 / createOplog 既有表 / createOplog 新
       表），均先于一切 clock 入账；v1 表、孤儿、非 WT 引擎路径不抬升。
-- [ ] AC-S4-3 fail-closed 测试钉码：T11 三处 39992/39992/39993 + m6 两处 39990/39991
+- [x] AC-S4-3 fail-closed 测试钉码：T11 三处 39992/39992/39993 + m6 两处 39990/39991
       （`ASSERT_THROWS_CODE`，`unittest.h:138`），四码全覆盖。
-- [ ] AC-S4-4 include 扫描：`oplog.cpp` +`oplog_hack.h`；`db.cpp` +`oplog_hack.h`；
+- [x] AC-S4-4 include 扫描：`oplog.cpp` +`oplog_hack.h`；`db.cpp` +`oplog_hack.h`；
       `storage_engine.h` +`oplog_hack.h`；`wiredtiger_kv_engine.h` +`oplog_hack.h`；
       `wiredtiger_oplog_migration.h` +`oplog_hack.h`；`kv_engine.h` / `kv_storage_engine.h`
       经 `record_store.h` 传递含 `oplog_hack.h`（无新 include）——全为 storage 同层或上层
@@ -345,3 +345,14 @@ AC-S4（随稿新增；round 4 修订）：
   configure"的范畴，维持在外部条件清单 #1；R1/R2 修复的正确性由继承链静态核实承重
   （`KVEngine` 现有虚函数、`KVStorageEngine` override 对准 `StorageEngine` 基类、
   转发一行与 `isEphemeral` 同形、其余 KVEngine/MMAPv1 继承默认零行为变化）。
+- **2026-12-22 round 6（slice 4 fixup 2 `2efe5765d7` 复审放行 @宪宪_review，slice 4 关闭，
+  F001 四切片全关）**：R1/R2 修复的六环转发链逐一核实闭合（`storage_engine.h:219` →
+  `kv_engine.h:229` 新基类虚函数 → `wiredtiger_kv_engine.h:102` override 由 ill-formed
+  变合法 → `kv_storage_engine.h:120` 声明 → `.cpp:597` 一行转发 → `db.cpp:842` 消费点，
+  抬升线复活）；m8 五处断言与出口映射 1:1（fresh `:428`/迁移 `:533`/S2 `:497`/孤儿
+  `:444`/软拒绝 `:533`）；作者自查的 `ComparisonAssertion` 失败分支无条件编译雷独立坐实
+  （reviewer 备忘认领：其 m8 指令未含此点）；五 nit 与编译尝试报告接受（MSVC 14.16 在、
+  选项跑通、死于 scons 生成头）。剩余全为外部条件四条（scons 编译+三测试二进制执行 /
+  mongod 级 kill -9 W1~W6 / mongod 级 2038+ 重启 / OQ-1 降级范围）+ merge 备忘（历轮
+  review 为同族不同个体降级形态，merge-gate 前建议补跨族 review），Decision Packet
+  上浮 co-creator。
