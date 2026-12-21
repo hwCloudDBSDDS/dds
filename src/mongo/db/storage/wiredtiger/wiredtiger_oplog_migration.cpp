@@ -260,7 +260,9 @@ void abortCopy(WT_SESSION* session,
 
 // S0/S1 executor: guards, staging create, re-encoding copy, durability barrier, drop,
 // rename. Every crash window maps back onto the state machine (W1-W3 -> S1, W4 -> S2).
-void runMigration(WT_SESSION* session,
+// Returns true when the table is encoding v2; false when it soft-refused and the v1
+// table keeps serving.
+bool runMigration(WT_SESSION* session,
                   const MarkerTable& finalTable,
                   const std::string& dbpath,
                   const CatalogScanResult& catalog) {
@@ -274,7 +276,7 @@ void runMigration(WT_SESSION* session,
             softRefuse(finalTable.uri,
                        str::stream() << "insufficient disk space (have " << freeBytes
                                      << " bytes free, need at least " << 3 * fileSize << ")");
-            return;
+            return false;
         }
     }
 
@@ -284,7 +286,7 @@ void runMigration(WT_SESSION* session,
     if (catalog.oplogHasUserIndexes) {
         softRefuse(finalTable.uri,
                    "the oplog has user-created secondary indexes; drop them to allow migration");
-        return;
+        return false;
     }
 
     // S1: a previous attempt crashed before the drop (W1-W3). Its staging table is partial
@@ -335,7 +337,7 @@ void runMigration(WT_SESSION* session,
                       stagingCursor,
                       finalTable.uri,
                       "undecodable (negative) record key");
-            return;
+            return false;
         }
         const Timestamp optime =
             oploghack::oplogKeyToOptime(RecordId(rawKey), OplogKeyVersion::kV1);
@@ -354,7 +356,7 @@ void runMigration(WT_SESSION* session,
                       finalTable.uri,
                       str::stream() << "undecodable record key: "
                                     << newKey.getStatus().reason());
-            return;
+            return false;
         }
         WT_ITEM value;
         invariantWTOK(finalCursor->get_value(finalCursor, &value));
@@ -408,11 +410,12 @@ void runMigration(WT_SESSION* session,
 
     log() << "migrated oplog table " << finalTable.uri << " to oplog key encoding v2 ("
           << numRecords << " records)";
+    return true;
 }
 
 }  // namespace
 
-void migrateOplogKeyVersions(WT_CONNECTION* conn, const std::string& dbpath) {
+OplogKeyVersion migrateOplogKeyVersions(WT_CONNECTION* conn, const std::string& dbpath) {
     WiredTigerSession session(conn);
     WT_SESSION* wtSession = session.getSession();
 
@@ -422,7 +425,7 @@ void migrateOplogKeyVersions(WT_CONNECTION* conn, const std::string& dbpath) {
     if (!catalog.catalogTableFound) {
         if (markers.finals.empty() && !markers.stagingExists) {
             // Fresh deployment: nothing to migrate.
-            return;
+            return OplogKeyVersion::kV1;
         }
         // Oplog tables without a catalog is a foreign or corrupted dbpath.
         msgasserted(39990,
@@ -432,13 +435,13 @@ void migrateOplogKeyVersions(WT_CONNECTION* conn, const std::string& dbpath) {
 
     if (!catalog.oplogPresent) {
         if (markers.finals.empty() && !markers.stagingExists) {
-            return;  // no oplog anywhere: nothing to do
+            return OplogKeyVersion::kV1;  // no oplog anywhere: nothing to do
         }
         // Marker tables without a catalog entry are orphaned (e.g. leftovers of a dropped
         // deployment). Not ours to fix -- leave them untouched.
         log() << "oplog key v2 migration skipped: found oplog marker tables but no oplog"
               << " catalog entry; leaving them untouched";
-        return;
+        return OplogKeyVersion::kV1;
     }
 
     const std::string finalUri = str::stream() << "table:" << catalog.oplogIdent;
@@ -491,7 +494,7 @@ void migrateOplogKeyVersions(WT_CONNECTION* conn, const std::string& dbpath) {
             // rolls it back onto a missing .wt file.
             invariantWTOK(wtSession->checkpoint(wtSession, nullptr));
             log() << "completed interrupted oplog key v2 migration of " << finalUri;
-            return;
+            return OplogKeyVersion::kV2;
         }
         // X: the catalog references an oplog ident that carries no marker table at all.
         msgasserted(39992,
@@ -522,12 +525,13 @@ void migrateOplogKeyVersions(WT_CONNECTION* conn, const std::string& dbpath) {
         if (markers.stagingExists) {
             dropStagingTable(wtSession);
         }
-        return;
+        return OplogKeyVersion::kV2;
     }
 
     // S0/S1: v1 table, migrate it.
     invariant(finalTable->version == static_cast<int>(OplogKeyVersion::kV1));
-    runMigration(wtSession, *finalTable, dbpath, catalog);
+    return runMigration(wtSession, *finalTable, dbpath, catalog) ? OplogKeyVersion::kV2
+                                                                 : OplogKeyVersion::kV1;
 }
 
 }  // namespace mongo

@@ -116,19 +116,22 @@ v1.2 规则"final 缺失且无 temp → fassert"**误伤全新 dbpath**（新部
 | W2 拷贝完、屏障前 | S1 | 同上 | staging 数据页未入任何 checkpoint，残余同 W1 |
 | W3 屏障后、drop 前 | S1 | 同上（浪费一次拷贝，正确性无损） | 无额外残余 |
 | W4 drop 后、rename 前 | S2 | 直接完成 rename | drop/rename 元数据在 checkpoint#2 前不落盘；窗口内崩溃可回到引用已删 `.wt` 的元数据态 → 重启 open ENOENT 循环 |
-| W5 rename 完 | S3 | 跳过 | checkpoint#2 前崩溃 → rename 回滚，重启按 S1 重做（v1 数据仍在，正确性无损） |
+| W5 rename 完 | S3 | 跳过 | **比 W4 更险（round 4 D1 修订）**：rename 的文件搬迁是即时文件系统操作、不可回滚——崩溃只回滚 WT 元数据（final 条目仍记 v1 config、staging 条目仍在），但磁盘上 final 文件名下已是 v2 副本、staging 文件已被搬走。重启判 S1：drop staging 撞文件缺失 → `invariantWTOK` abort 循环；或 drop 容忍后把 **v2 表按 v1 重编码**（v2 key 恒正，负 key 守卫不触发；按 v1 解 = secs 减半/位污染）→ 节点带着一张被当 v1 的 v2 表起来，复制读全错；v1 已随 drop 删除，无副本 |
 | W6 rename 元数据 vs 文件搬迁间 | 无中间态（WT meta-track 单 rename 原子，评审 v1.1 已核 `__wt_meta_track`） | 落 W4 或 W5 | 同左 |
 
 **承重墙**：drop final 只发生在 temp checkpoint 成功之后 ⇒ 到达 S2 必然 temp 完整持久 ⇒
 rename 后数据完整。这是全状态机的数据安全不变量。
 
-**m4 补注（journal 关闭，round 3 评审）**：上表"重启行为"以 journal 开启为前提（DDL 经
-journal 即时持久）。`journal.enabled=false` 时 drop/rename/abortCopy 清理 drop 的元数据要
-到下一次 checkpoint 才落盘：rename 后补的 checkpoint#2 把不一致窗口从"至下次周期
-checkpoint（~60s）"缩到毫秒级，但**没有关闭**——W4/W5 与 abortCopy 的 drop 在
-checkpoint#2 前崩溃仍可能留下引用已删 `.wt` 的元数据 → 重启 open ENOENT 循环。这是
-journal 关闭下任何 DDL 的固有性质（MongoDB 自身 drop/renameCollection 同样暴露），不属
-本模块可修；运维含义进发布说明。
+**m4 补注（journal 关闭，round 3 评审提出、round 4 D1 修订）**：上表"重启行为"以 journal
+开启为前提（DDL 经 journal 即时持久）。`journal.enabled=false` 时 drop/rename/abortCopy
+清理 drop 的元数据要到下一次 checkpoint 才落盘：rename 后补的 checkpoint#2 把不一致窗口
+从"至下次周期 checkpoint（~60s）"缩到毫秒级，但**没有关闭**——且 W4 与 W5 的失败形态
+不同：W4 崩溃 → 元数据引用已删的 final `.wt` → 重启 open ENOENT **响亮失败**；W5 崩溃 →
+文件已搬到 final 名下而元数据回滚 → **静默损坏**（v2 表被当 v1 重编码）或 staging
+ENOENT 循环，且 v1 已删无副本。abortCopy 的清理 drop 在 checkpoint#2 前崩溃只残留孤儿
+文件（W1 族），无损。这是 journal 关闭下任何 DDL 的固有性质（MongoDB 自身
+drop/renameCollection 同样暴露），不属本模块可修；**运维含义：journal 关闭 + 迁移窗口
+内崩溃可能需要 resync/restore——此句进发布说明。**
 
 ### 5. v2 建表触发（评审焦点①）
 
@@ -152,31 +155,45 @@ journal 关闭下任何 DDL 的固有性质（MongoDB 自身 drop/renameCollecti
   切片 2 已版本化）。
 - **capped 配置**：由 catalog CollectionOptions 驱动，WT 表配置随元数据整体迁移。
 
-## Slice 4：时钟天花板接线（2026-12-22 随稿）
+## Slice 4：时钟天花板接线（2026-12-22 随稿；round 4 补重启路径）
 
 切片 1 的策略默认值 `_maxSupportedSecs = kMaxSignedInt`（2038 上限，保护 v1 表）在本地
-oplog 表确认为 v2 后抬升：
+oplog 表确认为 v2 后抬升。
+
+**round 4 修订（重启缺口，§四 citation 追查发现）**：round 3 的抬升只挂在 `createOplog`
+两处，而 createOplog 全树仅 3 个生产调用点（`initializeReplSetStorage:407` initiate /
+`StorageInterfaceImpl:379` → `initial_syncer:611` initial sync / fresh create）——
+`ReplicationCoordinatorImpl::startup:757` **不调 createOplog**，正常重启（oplog 已存在）
+根本不经过它们：重启后 replset 节点的 clock 天花板保持 2038，sync source 推来的 2038+
+cluster time 会撞 40484。round 3"全部启动路径经 createOplog"的说法**错误**，round 4
+更正并补第三条抬升线：
 
 - **static_assert 接线**（切片 1 既有约定）：`oplog.cpp`——唯一同时消费
   `oploghack::kV2MaxSecs` 与 `LogicalClock::kMaxUnsignedSecs` 的 TU，编译期钉死等宽。
-- **抬升点**：`raiseLogicalClockCeilingForV2Oplog`（`oplog.cpp` 匿名 ns）读**已打开**
-  record store 的 `oplogKeyVersion()`（与 39998 闸同一事实源），kV2 →
-  `setMaxSupportedSecs(kMaxUnsignedSecs)`。调用点恰 2 处：
-  1. `createOplog` 既有表路径——`acquireOplogCollectionForLogging` 之后、
-     `initTimestampFromOplog` 回放之前（replset 与 standalone 共用此函数；
-     `ReplicationCoordinatorExternalStateImpl:407` / `StorageInterfaceImpl:378` /
-     `initial_syncer:611` 全部经此）；
-  2. 新建表路径——createCollection 提交后（新表必为 v2）。
+- **抬升点 3 处**：
+  1. **`db.cpp` mongoDbMain（`LogicalClock::set` 之后、repl coordinator 构造之前）**：
+     `StorageEngine::oplogKeyVersion()` 新虚访问器（默认 kV1；WiredTiger 覆写，返回
+     构造期 `migrateOplogKeyVersions` 的解析结果，存 `_oplogKeyVersion` 成员）== kV2 →
+     `setMaxSupportedSecs(kMaxUnsignedSecs)`。**覆盖正常重启**。顺序 citation 链：
+     `db.cpp:334` initializeStorageEngine（迁移+解析，此时时钟尚不存在，只能存成员）→
+     `db.cpp:829-830` LogicalClock::set → 本抬升行 → `:832+` repl coordinator / 恢复 /
+     铸币构造。引擎就位证据：`storage_engine_init.cpp:191` setStorageEngine 先于 :830。
+  2. **`createOplog` 既有表路径**（`oplog.cpp`）——`acquireOplogCollectionForLogging`
+     之后、`initTimestampFromOplog` 回放之前，`raiseLogicalClockCeilingForV2Oplog` 读
+     已打开 RS 的 `oplogKeyVersion()`（与 39998 闸同源）。覆盖 standalone 启动回放。
+  3. **`createOplog` 新建表路径**——createCollection 提交后（新表必为 v2）。覆盖 fresh
+     部署 / initial sync 兜底建表 / ephemeral（迁移模块对 ephemeral 门控关闭）。
 - **保持保守的情形（=升级前行为，无损）**：v1 表（迁移软拒绝：磁盘不足/索引守卫/负
-  key）→ 不抬升，40482/40483 闸维持；非 WT 引擎（`oplogKeyVersion()` 默认 kV1）→ 不抬升。
-- **时序不变量**：抬升必须先于 oplog 尾部进 clock（`initTimestampFromOplog` →
-  `setClusterTimeFromTrustedSource` 的 40483）与任何复制 advanceClusterTime——否则
-  2038+ 尾部会在抬升前触发 40483 拒启。两调用点均满足。
-- **测试钉码**（评审 m5）：`FassertsWhenCatalogOplogHasNoMarker` → 39992、
-  `FassertsOnUnknownMarkerVersion` → 39992、`FassertsOnForeignStaging` → 39993
-  （按实码落点：X 态 `wiredtiger_oplog_migration.cpp:497` 与未知版本 `:505` 都是 39992；
-  `39990` 是 catalog 表整体缺失分支 `:428`，上述三测试未覆盖）。观察项：39990/39991
-  有码无测，是否补测由下轮评审裁定，不扩本稿 scope。
+  key）→ 引擎报告 kV1 不抬升，40482/40483/40484 闸维持；孤儿/无 oplog → kV1；非 WT
+  引擎（基类默认 kV1）→ 不抬升；时钟判空（理论上不可达：`:830` 先于本行 set）→ 保守跳过。
+- **时序不变量**：抬升先于一切 clock 入账——重启路径由构造顺序保证（抬升点 1 的
+  citation 链）；createOplog 路径在尾部回放之前。
+- **测试钉码**（评审 m5 + m6）：T11 三处 `ASSERT_THROWS_CODE` 39992/39992/39993（实码
+  落点 `wiredtiger_oplog_migration.cpp:497`/`:505`/`:512`；round 4 评审认账撤回其
+  39990 备忘口径）；m6 补两测——`FassertsWhenCatalogTableAbsent` → 39990（`:428`）、
+  `FassertsOnExtraMarkerTable` → 39991（`:459`）。四个 fail-closed 码全部有测。
+- **m7（评审标记可选，未做）**：S1 路径 drop staging 前先 open final cursor，给无
+  journal 的 W5 残余留一份可手工抢救的副本。
 
 ### 外部条件清单（slice 4"完成"声明与 merge 的前置，P5）
 
@@ -188,19 +205,24 @@ oplog 表确认为 v2 后抬升：
    ```
    重点：T2 config 串回环、logged 表上 bulk 游标能否打开、T7/T11 断言方向。
 2. **mongod 级 kill -9 崩溃测试**：W1~W6 逐窗口真实复现（round 2 评审 m2 遗留，
-   in-process 测试无法替代 kill -9 的持久化语义）。
-3. **OQ-1（co-creator）**：v2→v1 降级迁移是否入范围——slice 4 交付时一并上浮。
+   in-process 测试无法替代 kill -9 的持久化语义）；`journal.enabled=false` 下 W4（响亮
+   ENOENT）与 W5（静默损坏）两分支单独复现。
+3. **mongod 级 2038+ 重启测试（round 4 评审追加）**：v2 表 + `minvalid`/oplog 尾部带
+   2038+ Timestamp → 重启不得 40482/40483/40484。
+4. **OQ-1（co-creator）**：v2→v1 降级迁移是否入范围——slice 4 交付时一并上浮。
 
-AC-S4（随稿新增）：
+AC-S4（随稿新增；round 4 修订）：
 
 - [ ] AC-S4-1 static_assert 等宽钉死在 `oplog.cpp`（编译期成立即过；两常量分属
       storage/db 两目录、本 TU 为唯一双头文件消费点的标注已在注释）。
-- [ ] AC-S4-2 `raiseLogicalClockCeilingForV2Oplog` 调用点恰 2 处，均在 clock 回放/advance
-      之前；v1 表与非 WT 引擎路径不抬升。
-- [ ] AC-S4-3 三处 fail-closed 测试钉码 39992/39992/39993（`ASSERT_THROWS_CODE`，
-      `unittest.h:138`）。
-- [ ] AC-S4-4 include 扫描：`oplog.cpp` 新增 `oplog_hack.h` 1 处；`getRecordStore()`
-      使用有树内先例（`oplog.cpp:167`，record_store.h 传递可见）。
+- [ ] AC-S4-2 抬升点恰 3 处（db.cpp 时钟创建后 / createOplog 既有表 / createOplog 新
+      表），均先于一切 clock 入账；v1 表、孤儿、非 WT 引擎路径不抬升。
+- [ ] AC-S4-3 fail-closed 测试钉码：T11 三处 39992/39992/39993 + m6 两处 39990/39991
+      （`ASSERT_THROWS_CODE`，`unittest.h:138`），四码全覆盖。
+- [ ] AC-S4-4 include 扫描：`oplog.cpp` +`oplog_hack.h`；`db.cpp` +`oplog_hack.h`；
+      `storage_engine.h` +`oplog_hack.h`；`wiredtiger_kv_engine.h` +`oplog_hack.h`；
+      `wiredtiger_oplog_migration.h` +`oplog_hack.h`——全为 storage 同层或上层消费，
+      无 storage→db 反向 include（`oplog_hack.h` 不含任何 db 头）。
 
 ## Acceptance Criteria
 
@@ -282,3 +304,14 @@ AC-S4（随稿新增）：
   01e11059→984fb575 / b64619d3→73d74de3 / d34f7d67→4b7cfdb8 / 5b00fee5→13793497 /
   5dfe81b3→d203e541。报告用语更正：本树无 `MsgAssertionException`，实际类型
   `error_details::NonspecificAssertionException`（评审 round 3 更正）。
+- **2026-12-22 round 4（slice 4 复审退回处理 @宪宪_claude，fixup）**：slice 4 代码放行
+  （`933a70a4`，评审对源码坐实 static_assert 常量/访问级别/include 方向/两处顺序）；D1
+  【Major·文档】W5 行把 journal 关闭崩溃写成"正确性无损"与实况相反——rename 文件搬迁
+  即时不可回滚，元数据回滚 → v2 表被当 v1 重编码（静默损坏）或 staging ENOENT 循环，
+  v1 已随 drop 删除，W 表 + 补注按实况改写并区分 W4 响亮失败/W5 静默损坏；m6 补
+  39990/39991 两测（四码全有测）；评审 §四 citation 追查揪出 round 3 接线缺口——
+  `ReplicationCoordinatorImpl::startup:757` 不调 createOplog，正常 replset 重启不抬升
+  （2038+ cluster time 撞 40484），补 `StorageEngine::oplogKeyVersion()` 虚访问器 +
+  `db.cpp` 时钟创建后抬升（顺序链 `db.cpp:334`→`:829-830`→抬升→`:832+` 闭环）；外部
+  条件加 mongod 级 2038+ 重启测试。m7（S1 先 open final 再 drop staging）评审标记
+  可选，本轮不做。

@@ -538,8 +538,11 @@ WiredTigerKVEngine::WiredTigerKVEngine(const std::string& canonicalName,
         // Recover from interrupted migrations and upgrade v1 oplog tables to the v2 key
         // encoding before anything can open them. This runs while no MongoDB-level
         // collection exists and no background journal/checkpoint thread has started.
-        // See docs/features/F001-y2038-oplog-key-v2.md (slice 3).
-        migrateOplogKeyVersions(_conn, path);
+        // See docs/features/F001-y2038-oplog-key-v2.md (slice 3). The resolved encoding is
+        // stored and surfaced via StorageEngine::oplogKeyVersion(); mongoDbMain widens the
+        // logical clock from it once the clock is created -- after this constructor runs
+        // (F001 slice 4).
+        _oplogKeyVersion = migrateOplogKeyVersions(_conn, path);
     }
 
     if (_durable && !_ephemeral) {

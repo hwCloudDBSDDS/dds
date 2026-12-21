@@ -455,5 +455,24 @@ TEST(WiredTigerMigrationTest, FassertsOnForeignStaging) {
     ASSERT_THROWS_CODE(runMigration(), DBException, 39993);
 }
 
+// 39990: marker tables exist but the catalog table itself is absent -- a foreign or
+// corrupted dbpath is refused rather than opened with a guessed encoding.
+TEST(WiredTigerMigrationTest, FassertsWhenCatalogTableAbsent) {
+    createTable(kFinalUri, 1);
+
+    ASSERT_THROWS_CODE(runMigration(), DBException, 39990);
+}
+
+// 39991: a second marker table that is not the catalog's oplog ident (e.g. a legacy
+// local.oplog.$main surviving the rename) is refused, listing the marker URIs.
+TEST(WiredTigerMigrationTest, FassertsOnExtraMarkerTable) {
+    createCatalog();
+    addCatalogEntry(kOplogNs, kFinalIdent);
+    createTable(kFinalUri, 1);
+    createTable("table:collection-9--99", 1);
+
+    ASSERT_THROWS_CODE(runMigration(), DBException, 39991);
+}
+
 }  // namespace
 }  // namespace mongo

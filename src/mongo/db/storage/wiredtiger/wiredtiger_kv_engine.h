@@ -41,6 +41,7 @@
 #include "mongo/bson/ordering.h"
 #include "mongo/bson/timestamp.h"
 #include "mongo/db/storage/kv/kv_engine.h"
+#include "mongo/db/storage/oplog_hack.h"
 #include "mongo/db/storage/wiredtiger/wiredtiger_oplog_manager.h"
 #include "mongo/db/storage/wiredtiger/wiredtiger_session_cache.h"
 #include "mongo/db/storage/wiredtiger/wiredtiger_util.h"
@@ -92,6 +93,14 @@ public:
 
     virtual bool isEphemeral() const override {
         return _ephemeral;
+    }
+
+    /**
+     * F001 slice 4: the final oplog table's key encoding as resolved by the startup
+     * migration in the constructor; see StorageEngine::oplogKeyVersion().
+     */
+    oploghack::OplogKeyVersion oplogKeyVersion() const override {
+        return _oplogKeyVersion;
     }
 
     virtual RecoveryUnit* newRecoveryUnit() override;
@@ -291,6 +300,11 @@ public:
 private:
     class WiredTigerJournalFlusher;
     class WiredTigerCheckpointThread;
+
+    // The final oplog table's key encoding, resolved by migrateOplogKeyVersions() in the
+    // constructor and consumed via StorageEngine::oplogKeyVersion() once the logical
+    // clock exists (F001 slice 4).
+    oploghack::OplogKeyVersion _oplogKeyVersion{oploghack::OplogKeyVersion::kV1};
 
     /**
      * Opens a connection on the WiredTiger database 'path' with the configuration 'wtOpenConfig'.

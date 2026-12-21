@@ -36,6 +36,7 @@
 #include "mongo/base/status.h"
 #include "mongo/bson/bsonobj.h"
 #include "mongo/bson/timestamp.h"
+#include "mongo/db/storage/oplog_hack.h"
 #include "mongo/util/mongoutils/str.h"
 
 namespace mongo {
@@ -206,6 +207,18 @@ public:
      * Returns true if the engine does not persist data to disk; false otherwise.
      */
     virtual bool isEphemeral() const = 0;
+
+    /**
+     * F001 slice 4: the key encoding of the local oplog store this engine resolved during
+     * construction. Engines with no oplog (or no opinion) return v1, which keeps the
+     * logical clock at the conservative 2038 ceiling; WiredTiger reports the startup
+     * migration's result so the clock can widen for encoding v2. Consumed once, in
+     * mongoDbMain, right after the LogicalClock is installed -- the engine constructor
+     * runs before the clock exists, so the resolved version is stored, not acted on.
+     */
+    virtual oploghack::OplogKeyVersion oplogKeyVersion() const {
+        return oploghack::OplogKeyVersion::kV1;
+    }
 
     /**
      * Only MMAPv1 should override this and return true to trigger MMAPv1-specific behavior.

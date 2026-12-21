@@ -30,6 +30,8 @@
 
 #include <string>
 
+#include "mongo/db/storage/oplog_hack.h"
+
 struct __wt_conn;
 typedef struct __wt_conn WT_CONNECTION;
 
@@ -59,7 +61,12 @@ namespace mongo {
  * metadata must never be opened with a guessed oplog encoding. Recoverable conditions (low
  * disk space, user indexes on the oplog, undecodable record keys) soft-refuse with a severe
  * log line and leave the v1 table serving exactly as before; the next startup retries.
+ *
+ * Returns the resolved key encoding of the final oplog table: kV2 when the table is (or has
+ * just been migrated to) encoding v2 -- the caller surfaces this so the logical clock's
+ * seconds ceiling can widen (slice 4); kV1 when there is no oplog, no catalog entry for one
+ * (orphan), or the migration soft-refused and the v1 table keeps serving.
  */
-void migrateOplogKeyVersions(WT_CONNECTION* conn, const std::string& dbpath);
+oploghack::OplogKeyVersion migrateOplogKeyVersions(WT_CONNECTION* conn, const std::string& dbpath);
 
 }  // namespace mongo
