@@ -8,8 +8,8 @@ created: 2026-12-22
 
 # F001: Y2038 Oplog Key v2（切片 3：迁移状态机设计）
 
-> Status: design approved（round 1：D1/D2 + N1~N5 已并入本稿，随码交付）| Owner: 宪宪_claude (cat-g52n4uq6) | Reviewer: 宪宪_review (cat-h4330yzw)
-> 分支 `feature/y2038-oplog-key-v2`，HEAD `73d74de3`
+> Status: design approved（round 2：落码 `13793497` 复审退回项 C1~C3/M1~M3/m1~m3 修订已并入本稿，随 fixup 交付）| Owner: 宪宪_claude (cat-g52n4uq6) | Reviewer: 宪宪_review (cat-h4330yzw)
+> 分支 `feature/y2038-oplog-key-v2`，落码 `13793497`，round 2 fixup 紧随其后
 
 ## Why
 
@@ -68,8 +68,12 @@ v1.2 规则"final 缺失且无 temp → fassert"**误伤全新 dbpath**（新部
    v1 继续服务（=升级前原行为，2038 前无损），下次启动自动重试（约束①语义）。
 2. **用户索引守卫**：catalog 表原始读（ns→ident 映射存于一张 WT 表，条目 BSON 格式稳定
    `{ns, ident}`，`kv_catalog.cpp:370-372` 已核实；catalog 表 ident 名实现期坐实，见 OQ-4）。
-   发现 `local.oplog.rs.` 前缀的非本体条目（用户索引）→ 软拒绝同上。依据：索引条目内嵌
-   v1 RecordId，迁移后全部失效（评审 v1.1 补充项）。
+   round 2 评审 C1【Critical】：索引 ident **内联在集合条目自身**的顶层 `idxIdent` 子对象
+   （`{<indexName>: <ident>}`，`putMetaData kv_catalog.cpp:495-513` 写入、`getIndexIdent
+   :445-446` 读取；`newCollection` 初始条目不带该字段 `:406-411`）——**不存在**
+   `local.oplog.rs.<idx>` 形式的独立 catalog 条目，原"前缀扫描"方案是死码。修订：守卫 =
+   oplog 条目 `idxIdent` 为非空子对象 → 软拒绝同上。依据：索引条目内嵌 v1 RecordId，
+   迁移后全部失效（评审 v1.1 补充项）。
 3. **建 temp**：复制 final 的 WT metadata **原始 config 串**，仅替换
    `oplogKeyExtractionVersion=1` → `=2`，**不碰 `log=`**（评审 D1【Critical】：WT rename 把
    config 串原样搬到新 URI，而 `generateCreateString:613-618` 把 `log=(enabled=…)` 写进表
@@ -81,13 +85,28 @@ v1.2 规则"final 缺失且无 temp → fassert"**误伤全新 dbpath**（新部
    temp 可用 `bulk` cursor）；逐条先显式查 `repr >= 0`（评审 N1：`oplogKeyToOptime` 内部
    `invariant(repr >= 0)`——裸解码遇负 key 会崩进程且 temp 来不及 drop → 重启 S1 → 再崩
    **崩溃循环**；显式检查 → abort + drop temp + 软拒绝），再 `oplogKeyToOptime(id, kV1)` →
-   `keyForOptime(optime, kV2)`（`StatusWith` 一律 `invariantOK`，`assert_util.h:458`）；
+   `keyForOptime(optime, kV2)`（round 2 评审 M1：本树**无** `invariantOK` 包装宏，
+   `assert_util.h:452-462` 是 `invariantWithLocation(StatusWith<T>)` 模板本身——`StatusWith`
+   用显式 `isOK()` 检查；重编码失败与负 key 走同一 abort + drop temp + 软拒绝清理路径，
+   抽 `abortCopy` helper 两处共用，评审 m1）；
    `dassert(extractKey(value, kV2) == 重编码 key)` 交叉验证 key 与文档自身 `ts` 字段
    （评审 N5，零成本保险）；value 原样拷贝（编码只作用于 key，BSON 不动）。
    损坏即软拒绝，**绝不猜编码**（与 39998 闸同一 fail-closed 原则）。
-5. **持久化屏障**：`session->log_flush("sync=on")`（树内先例
-   `wiredtiger_session_cache.cpp:290`；全表 checkpoint 为后备）——staging 保持 logged，
-   一次 sync 使全部 auto-commit 插入落 journal，即 S2 承重墙的成立条件。
+5. **持久化屏障**：`session->checkpoint(nullptr)`，round 2 评审 C2/C3 定稿（替换 round 1
+   的 `log_flush("sync=on")`）：
+   - C2【Critical】：WT 3.1.1 的 bulk 路径（`__wt_bulk_insert_row` → reconcile →
+     `__wt_bt_write`）**不产生任何 journal record**（`rec_write.c`/`bt_io.c`/`cur_bulk.c`
+     零 `__wt_txn_log_op` 命中，阳性对照 `row_modify.c:209`=1）——`log_flush` 只 sync
+     已记录的 DDL，bulk 数据页既不在 journal 也不在任何 checkpoint，W4 崩溃恢复后 staging
+     是空表 → rename 出**空的生产 oplog**（静默丢整表）。
+   - C3：journal 关闭时 `log_flush` 返回 EINVAL（WT `session_api.c` 拒绝）→ 升级即崩溃
+     循环；无条件 checkpoint 两种形态都成立（树内先例
+     `wiredtiger_session_cache.cpp:293`，`isDurable()` 守卫外的 checkpoint 分支）。
+   - **rename 后补一次 checkpoint**（C3）：无 journal 时 drop/rename 元数据在下次
+     checkpoint 前不落盘，崩溃会回到"final 存在但 `.wt` 已删"的 open ENOENT 崩溃循环；
+     此时仅元数据脏，成本近零。S2 完成态的 rename 后同样补一次。
+   staging 叶子页 bulk 已写盘，checkpoint 主要把它们发布进文件元数据，相对拷贝成本很
+   低——S2 承重墙的成立条件。
 6. **drop final**（remove_files=true）→ 7. **rename** temp → final 原 URI（ident 保持 →
    catalog 映射、SizeStorer 条目全部继续有效）。
 
@@ -139,10 +158,13 @@ rename 后数据完整。这是全状态机的数据安全不变量。
       唯 `oplogKeyExtractionVersion` 不同（harness 读 `metadata:` 前后对比）。
 - [ ] WT 级测试：`generateCreateString` 建的 v2 表 → 打开 RS 后 `oplogKeyVersion()==kV2`；
       v1 表 → kV1（评审清单项 2）。
-- [ ] 状态机矩阵（落码实现为 10 例）：NOOP（全新 dbpath）/ S0 happy（v1→v2，key 重编码、
-      value 逐字节相同、AC-M5）/ S1（残留 temp）/ S2（drop final 模拟）/ S3+残留 /
-      孤儿跳过（N2）/ 索引守卫 / 负 key 软拒绝（N1）/ catalog 有 oplog 无 marker 拒启（X）/
-      异物 staging 拒启（39993）。磁盘守卫依赖宿主空间，代码评审覆盖。
+- [ ] 状态机矩阵（落码实现为 11 例）：NOOP（全新 dbpath）/ S0 happy（v1→v2，key 重编码、
+      value 逐字节相同、AC-M5）/ S1（残留 temp）/ S2（drop final 模拟；round 2 评审 m2
+      如实标注：in-process 只覆盖 rename 路径，W4 持久性靠 checkpoint + logged DDL 构造
+      保证，mongod 级 kill -9 真实崩溃测试列入切片 4 外部条件清单）/ S3+残留 /
+      孤儿跳过（N2）/ 索引守卫（round 2 评审 C1：测试改为往 oplog 条目写 `idxIdent`
+      子对象，编码真实目录格式）/ 负 key 软拒绝（N1）/ catalog 有 oplog 无 marker 拒启（X）/
+      未知版本（39992）/ 异物 staging 拒启（39993）。磁盘守卫依赖宿主空间，代码评审覆盖。
 
 ## Dependencies
 
@@ -152,8 +174,10 @@ rename 后数据完整。这是全状态机的数据安全不变量。
 
 ## Risk
 
-- **R-A（已消解）**：原 `checkpoint(target=)` 支持性风险随 D1 修订消失（staging 恒 logged，
-  屏障改 `log_flush("sync=on")`，树内已有先例）。
+- **R-A（已消解，round 2 再修订）**：原 `checkpoint(target=)` 支持性风险消失；屏障形态
+  随 round 2 评审 C2/C3 定为**无条件全量 `checkpoint(nullptr)`**（bulk 数据页不经 journal、
+  `log_flush` 在 journal 关闭时 EINVAL，见 §4.5；树内先例
+  `wiredtiger_session_cache.cpp:293`）。
 - **R-B**：catalog 原始读与 catalog 内部格式耦合——同 binary 内耦合，可接受；
   条目格式 `:370-372` 已核。
 - **R-C**：软拒绝长期滞留（守卫不过 → 永远 v1）→ severe 日志 + startupWarning +
@@ -178,3 +202,13 @@ rename 后数据完整。这是全状态机的数据安全不变量。
   跳过）落稿；N1（负 key 显式检查防崩溃循环）/ N2（孤儿态）/ N3（拒启报错列全 URI）/
   N4（磁盘预检升 3×）/ N5（`dassert` 交叉验证）随稿并入。startupWarning 落地为 severe
   日志（本树无 startup_warning 机制）。
+- **2026-12-22 round 2（落码 `13793497` 复审 @宪宪_review，fixup 交付）**：
+  C1【Critical】索引守卫改 `idxIdent` 子对象检测（原 `local.oplog.rs.<idx>` 前缀扫描是
+  死码——索引 ident 内联在集合条目自身，T7 同步改造为编码真实目录格式）；C2【Critical】
+  屏障改无条件 `checkpoint(nullptr)`（bulk 路径零 journal record，`log_flush` 承不了
+  W4 承重墙）；C3【Critical】journal 关闭时 `log_flush`=EINVAL 崩溃循环，并入 C2 修法，
+  rename 后补 checkpoint；M1 本树无 `invariantOK`（改显式 `isOK()`，staging 无 marker 走
+  39993）；M2 `OplogKeyVersion` 裸名加 `using oploghack::OplogKeyVersion`；M3 四个
+  fail-closed 码统一 `msgasserted`（带消息、`DBException` 可被测试断言，`fassertFailed`
+  是 `std::abort()`）；m1 重编码失败并入 `abortCopy` 共用清理路径；m2 T4 如实标注覆盖
+  范围；m3 feature-doc 注释修正（`ns` 故意带 null 值，`kv_catalog.cpp:290-291`）。

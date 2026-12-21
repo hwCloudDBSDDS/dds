@@ -50,6 +50,9 @@
 #include "mongo/util/mongoutils/str.h"
 
 namespace mongo {
+
+using oploghack::OplogKeyVersion;
+
 namespace {
 
 const char kCatalogUri[] = "table:_mdb_catalog";
@@ -57,7 +60,6 @@ const char kStagingUri[] = "table:oplog_migration_v2_staging";
 const char kFinalIdent[] = "collection-1--42";
 const char kFinalUri[] = "table:collection-1--42";
 const char kOplogNs[] = "local.oplog.rs";
-const char kOplogIndexNs[] = "local.oplog.rs.$user_idx";
 const char kOtherNs[] = "local.foo";
 
 std::string oplogTableConfig(int version) {
@@ -108,10 +110,17 @@ protected:
             _session->create(_session, kCatalogUri, "key_format=q,value_format=u,"));
     }
 
-    void addCatalogEntry(StringData ns, StringData ident) {
+    // Mirrors KVCatalog's entry format: {"ns", "ident"} plus an optional top-level
+    // "idxIdent" sub-object ({<indexName>: <ident>}), which putMetaData appends when the
+    // collection has secondary indexes (kv_catalog.cpp:495-513). The KVCatalog never
+    // writes separate catalog rows for indexes.
+    void addCatalogEntry(StringData ns, StringData ident, const BSONObj& idxIdent = BSONObj()) {
         BSONObjBuilder b;
         b.append("ns", ns);
         b.append("ident", ident);
+        if (!idxIdent.isEmpty()) {
+            b.append("idxIdent", idxIdent);
+        }
         BSONObj doc = b.obj();
         WT_CURSOR* cursor = nullptr;
         invariantWTOK(_session->open_cursor(_session, kCatalogUri, nullptr, nullptr, &cursor));
@@ -321,6 +330,10 @@ TEST(WiredTigerMigrationTest, DropsLeftoverStagingAndMigrates) {
 
 // T4 / S2: a crash between the drop and the rename leaves the catalog oplog ident without
 // a table; the fully durable staging copy is renamed in and the data is intact.
+// Scope note (review m2): this exercises the rename path only -- an in-process test cannot
+// kill the connection and replay WT recovery. W4 durability holds by construction after
+// the checkpoint barrier (bulk pages land in the checkpoint; drop/rename are logged DDL);
+// a real crash test (mongod-level kill -9 across W1-W6) is on the slice 4 list.
 TEST(WiredTigerMigrationTest, CompletesInterruptedRename) {
     createCatalog();
     addCatalogEntry(kOplogNs, kFinalIdent);
@@ -379,11 +392,14 @@ TEST(WiredTigerMigrationTest, SkipsOrphanMarkerTable) {
 }
 
 // Guard: a user-created index on the oplog embeds v1 RecordIds, so migration soft-refuses
-// and the v1 table keeps serving.
+// and the v1 table keeps serving. Index idents live in the oplog's own catalog entry as
+// the top-level idxIdent sub-object (review C1) -- there are no separate catalog rows for
+// indexes.
 TEST(WiredTigerMigrationTest, RefusesMigrationWithUserIndex) {
     createCatalog();
-    addCatalogEntry(kOplogNs, kFinalIdent);
-    addCatalogEntry(kOplogIndexNs, "index-5--42");
+    // One user-created index on the oplog: putMetaData appends
+    // {"idxIdent": {"user_idx": <ident>}} to the collection's entry (kv_catalog.cpp:495-513).
+    addCatalogEntry(kOplogNs, kFinalIdent, BSON("user_idx" << "index-5--42"));
     createTable(kFinalUri, 1);
     insertEntry(kFinalUri, OplogKeyVersion::kV1, makeOplogTs(0), makeOplogDoc(makeOplogTs(0)));
 

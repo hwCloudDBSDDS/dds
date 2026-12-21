@@ -41,9 +41,11 @@ namespace mongo {
  * Oplog tables are recognized by the "oplogKeyExtractionVersion" field of their WiredTiger
  * app_metadata. The migration creates a staging table carrying the final table's raw config
  * with only the version field changed, copies every entry while re-encoding its key, and
- * atomically swaps the tables with a drop + rename sequence. The staging table is synced
- * (log_flush) before the final table is dropped, so a crash after the drop leaves a fully
- * durable copy behind and the rename is completed on the next startup.
+ * atomically swaps the tables with a drop + rename sequence. A full WiredTiger checkpoint
+ * makes the staging copy durable before the final table is dropped (bulk-loaded pages do
+ * not enter the journal), so a crash after the drop leaves a fully durable copy behind and
+ * the rename is completed on the next startup; a second checkpoint right after the rename
+ * persists the swap's metadata for journal-disabled engines.
  *
  * Detection, the state machine and the guard contracts are specified in
  * docs/features/F001-y2038-oplog-key-v2.md (slice 3).
@@ -52,11 +54,11 @@ namespace mongo {
  * opened (the WiredTigerKVEngine constructor satisfies both). The caller gates on writable,
  * non-ephemeral, non-repair engines.
  *
- * Fail-closed contract: KVCatalog-vs-WiredTiger metadata inconsistencies fassert the
- * process (39990-39993) -- a dbpath whose catalog disagrees with its table metadata must
- * never be opened with a guessed oplog encoding. Recoverable conditions (low disk space,
- * user indexes on the oplog, undecodable record keys) soft-refuse with a severe log line
- * and leave the v1 table serving exactly as before; the next startup retries.
+ * Fail-closed contract: KVCatalog-vs-WiredTiger metadata inconsistencies terminate startup
+ * with a fatal assertion (39990-39993) -- a dbpath whose catalog disagrees with its table
+ * metadata must never be opened with a guessed oplog encoding. Recoverable conditions (low
+ * disk space, user indexes on the oplog, undecodable record keys) soft-refuse with a severe
+ * log line and leave the v1 table serving exactly as before; the next startup retries.
  */
 void migrateOplogKeyVersions(WT_CONNECTION* conn, const std::string& dbpath);
 

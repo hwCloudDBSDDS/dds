@@ -55,6 +55,8 @@
 
 namespace mongo {
 
+using oploghack::OplogKeyVersion;
+
 namespace {
 
 // Deterministic staging URI. It lives outside the KVCatalog ident space
@@ -68,9 +70,10 @@ const char kMarkerField[] = "oplogKeyExtractionVersion";
 // the KVCatalog itself is initialized.
 const char kCatalogUri[] = "table:_mdb_catalog";
 const StringData kOplogNs = "local.oplog.rs"_sd;
-const StringData kOplogIndexNsPrefix = "local.oplog.rs."_sd;
 
-// Migration fasserts (fail-closed on catalog/metadata disagreement):
+// Migration fatal startup assertions (fail-closed on catalog/metadata disagreement; all
+// four go through msgasserted so the message reaches the log and tests can assert -- review
+// M3: fassertFailed is std::abort() with no message):
 // 39990 - oplog marker tables exist but the catalog table is absent
 // 39991 - marker tables exist other than the catalog's oplog ident (listed by URI)
 // 39992 - the catalog's oplog ident has no marker table, or carries an unknown version
@@ -138,8 +141,14 @@ MetadataScanResult scanMarkers(WT_SESSION* session) {
         if (uriSd == StringData(kStagingUri)) {
             // The staging table is only ever created by this module, always with the
             // current (v2) version. Anything else under that exact name is foreign and
-            // rejected by the caller (39993).
-            invariantOK(version);
+            // refused (39993) -- including a marker-less table, which this module never
+            // creates (review M1: invariantOK(StatusWith) does not exist in this tree, so
+            // the check is explicit).
+            if (!version.isOK()) {
+                msgasserted(39993,
+                            str::stream() << "refusing to start: table " << kStagingUri
+                                          << " carries no valid " << kMarkerField);
+            }
             out.stagingExists = true;
             out.stagingVersion = version.getValue();
             continue;
@@ -168,8 +177,10 @@ CatalogScanResult scanCatalog(WT_SESSION* session) {
         invariantWTOK(cursor->get_value(cursor, &value));
         BSONObj entry(reinterpret_cast<const char*>(value.data));
         // Entries are written by the KVCatalog as {"ns": <string>, "ident": <string>}
-        // (kv_catalog.cpp:370-372). The feature-tracker document carries neither field
-        // and is skipped here.
+        // (kv_catalog.cpp:370-372). The feature-tracker document is skipped by the same
+        // check: it deliberately carries a null "ns" (kv_catalog.cpp:290-291, to keep
+        // versions that call obj["ns"].String() from starting), which fails the String
+        // type test below.
         if (entry["ns"].type() != mongo::String || entry["ident"].type() != mongo::String) {
             continue;
         }
@@ -178,10 +189,17 @@ CatalogScanResult scanCatalog(WT_SESSION* session) {
         if (ns == kOplogNs) {
             out.oplogPresent = true;
             out.oplogIdent = ident.toString();
-        } else if (ns.startsWith(kOplogIndexNsPrefix)) {
-            // A user-created secondary index on the oplog. Index entries embed the v1
-            // RecordIds, which all become stale after a key re-encode.
-            out.oplogHasUserIndexes = true;
+            // Secondary indexes on the oplog live in the collection's OWN catalog entry,
+            // as the top-level "idxIdent" sub-object ({<indexName>: <ident>}; written by
+            // KVCatalog::putMetaData, kv_catalog.cpp:495-513, read by getIndexIdent
+            // :445-446). Entries created by newCollection carry no idxIdent field
+            // (kv_catalog.cpp:406-411), and the KVCatalog never writes separate catalog
+            // rows for indexes -- no "ns" beyond collection-level namespaces ever exists
+            // (review C1: the previous local.oplog.rs.<idx> prefix scan was dead code).
+            // Index entries embed the v1 RecordIds, which all become stale after a key
+            // re-encode.
+            const BSONElement idxIdent = entry["idxIdent"];
+            out.oplogHasUserIndexes = idxIdent.isABSONObj() && !idxIdent.Obj().isEmpty();
         }
     }
     invariant(ret == WT_NOTFOUND);
@@ -222,6 +240,22 @@ void softRefuse(const std::string& finalUri, const std::string& reason) {
 // Drops a staging table. Callers must have verified the marker version (39993 otherwise).
 void dropStagingTable(WT_SESSION* session) {
     invariantWTOK(session->drop(session, kStagingUri.c_str(), "remove_files=true"));
+}
+
+// Aborts a copy in progress: closes both cursors, drops the staging table and soft-refuses.
+// Shared by the two undecodable-key paths (negative raw key, review N1; failed re-encode,
+// review m1) -- the module contract is that an undecodable key never reaches
+// oplogKeyToOptime's invariant, so a bad table soft-refuses instead of crash-looping
+// through S1.
+void abortCopy(WT_SESSION* session,
+               WT_CURSOR* finalCursor,
+               WT_CURSOR* stagingCursor,
+               const std::string& finalUri,
+               const std::string& reason) {
+    invariantWTOK(stagingCursor->close(stagingCursor));
+    invariantWTOK(finalCursor->close(finalCursor));
+    dropStagingTable(session);
+    softRefuse(finalUri, reason);
 }
 
 // S0/S1 executor: guards, staging create, re-encoding copy, durability barrier, drop,
@@ -296,17 +330,32 @@ void runMigration(WT_SESSION* session,
             // late to matter). Refuse instead and leave the table serving as v1.
             severe() << "oplog key v2 migration aborted on " << finalTable.uri
                      << ": found negative record key " << rawKey;
-            invariantWTOK(stagingCursor->close(stagingCursor));
-            invariantWTOK(finalCursor->close(finalCursor));
-            dropStagingTable(session);
-            softRefuse(finalTable.uri, "undecodable (negative) record key");
+            abortCopy(session,
+                      finalCursor,
+                      stagingCursor,
+                      finalTable.uri,
+                      "undecodable (negative) record key");
             return;
         }
         const Timestamp optime =
             oploghack::oplogKeyToOptime(RecordId(rawKey), OplogKeyVersion::kV1);
         auto newKey = oploghack::keyForOptime(optime, OplogKeyVersion::kV2);
-        // v1 entries carry secs < 2^31 and inc <= INT32_MAX; the v2 encoding accepts both.
-        invariantOK(newKey);
+        // v1 entries carry secs < 2^31 and inc <= INT32_MAX, so a failure is unreachable
+        // in practice -- but the module's contract is that an undecodable key soft-refuses
+        // rather than crash-loops, and keyForOptime reports BadValue on out-of-range
+        // fields (e.g. inc > INT32_MAX). Same cleanup as the negative-key path (review
+        // m1; review M1: invariantOK(StatusWith) does not exist in this tree).
+        if (!newKey.isOK()) {
+            severe() << "oplog key v2 migration aborted on " << finalTable.uri
+                     << ": key re-encode failed: " << newKey.getStatus().reason();
+            abortCopy(session,
+                      finalCursor,
+                      stagingCursor,
+                      finalTable.uri,
+                      str::stream() << "undecodable record key: "
+                                    << newKey.getStatus().reason());
+            return;
+        }
         WT_ITEM value;
         invariantWTOK(finalCursor->get_value(finalCursor, &value));
         // Cross-check the re-encoded key against the document's own ts field.
@@ -323,15 +372,39 @@ void runMigration(WT_SESSION* session,
     invariantWTOK(stagingCursor->close(stagingCursor));
     invariantWTOK(finalCursor->close(finalCursor));
 
-    // Durability barrier: sync the journal so every auto-committed insert above is durable.
-    // This is the load-bearing wall of the state machine: the final table is only dropped
-    // after the staging copy is fully durable, so the post-drop crash state (S2) always
-    // holds a complete copy and the rename below can never lose data.
-    invariantWTOK(session->log_flush(session, "sync=on"));
+    // Durability barrier: checkpoint the connection. This is the load-bearing wall of the
+    // state machine: the final table is only dropped after the staging copy is fully
+    // durable, so the post-drop crash state (S2) always holds a complete copy and the
+    // rename can never lose data.
+    //
+    // A checkpoint -- not log_flush -- is load-bearing for two reasons (reviews C2/C3,
+    // both verified against the in-tree WT 3.1.1 sources):
+    // - Bulk-cursor inserts never enter the journal. WT's bulk path writes pages through
+    //   the reconciliation block manager (__wt_bulk_insert_row -> __rec_split* ->
+    //   __wt_bt_write) and emits no log records at all (zero __wt_txn_log_op hits in
+    //   rec_write.c / bt_io.c / cur_bulk.c; normal row inserts emit them at
+    //   row_modify.c:209). A log_flush would sync only the logged DDL records and leave
+    //   the copied data recoverable from nothing: a W4 crash would then replay an empty
+    //   staging table into S2 and rename an empty production oplog into place.
+    // - With storage.journal.enabled=false, log_flush fails with EINVAL (WT rejects it
+    //   when logging is disabled, session_api.c), turning the one-shot upgrade into a
+    //   crash loop on every startup.
+    // The checkpoint covers both shapes; the precedent is
+    // wiredtiger_session_cache.cpp:293. The staging leaf pages were already written to
+    // disk by the bulk load, so the checkpoint mainly publishes them in the file's
+    // metadata and is cheap relative to the copy.
+    invariantWTOK(session->checkpoint(session, nullptr));
 
     invariantWTOK(session->drop(session, finalTable.uri.c_str(), "remove_files=true"));
     invariantWTOK(
         session->rename(session, kStagingUri.c_str(), finalTable.uri.c_str(), nullptr));
+
+    // Persist the swap's metadata immediately. On a journal-disabled engine the drop and
+    // rename above only reach disk at the next checkpoint; a crash before it would roll
+    // the metadata back to "final exists" while its .wt file was already deleted -- an
+    // open_cursor ENOENT crash loop (review C3). Only metadata is dirty here, so this is
+    // nearly free.
+    invariantWTOK(session->checkpoint(session, nullptr));
 
     log() << "migrated oplog table " << finalTable.uri << " to oplog key encoding v2 ("
           << numRecords << " records)";
@@ -352,7 +425,9 @@ void migrateOplogKeyVersions(WT_CONNECTION* conn, const std::string& dbpath) {
             return;
         }
         // Oplog tables without a catalog is a foreign or corrupted dbpath.
-        fassertFailed(39990);
+        msgasserted(39990,
+                    str::stream() << "refusing to start: oplog marker tables exist but no "
+                                  << kCatalogUri << " catalog table was found");
     }
 
     if (!catalog.oplogPresent) {
@@ -400,12 +475,21 @@ void migrateOplogKeyVersions(WT_CONNECTION* conn, const std::string& dbpath) {
             // staging copy was fully durable before the drop ever executed, so completing
             // the rename restores the complete table.
             if (markers.stagingVersion != static_cast<int>(OplogKeyVersion::kV2)) {
-                fassertFailed(39993);
+                msgasserted(39993,
+                            str::stream() << "refusing to start: staging table " << kStagingUri
+                                          << " carries " << kMarkerField << '='
+                                          << markers.stagingVersion
+                                          << " instead of the current version "
+                                          << static_cast<int>(OplogKeyVersion::kV2));
             }
             log() << "completing interrupted oplog key v2 migration of " << finalUri
                   << " (rename)";
             invariantWTOK(
                 wtSession->rename(wtSession, kStagingUri.c_str(), finalUri.c_str(), nullptr));
+            // Same post-rename persistence as runMigration (review C3): on a
+            // journal-disabled engine the rename metadata must reach disk now, or a crash
+            // rolls it back onto a missing .wt file.
+            invariantWTOK(wtSession->checkpoint(wtSession, nullptr));
             log() << "completed interrupted oplog key v2 migration of " << finalUri;
             return;
         }
@@ -425,7 +509,12 @@ void migrateOplogKeyVersions(WT_CONNECTION* conn, const std::string& dbpath) {
 
     if (markers.stagingExists &&
         markers.stagingVersion != static_cast<int>(OplogKeyVersion::kV2)) {
-        fassertFailed(39993);
+        msgasserted(39993,
+                    str::stream() << "refusing to start: staging table " << kStagingUri
+                                  << " carries " << kMarkerField << '='
+                                  << markers.stagingVersion
+                                  << " instead of the current version "
+                                  << static_cast<int>(OplogKeyVersion::kV2));
     }
 
     if (finalTable->version == static_cast<int>(OplogKeyVersion::kV2)) {
