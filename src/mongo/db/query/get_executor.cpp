@@ -603,7 +603,8 @@ StatusWith<unique_ptr<PlanExecutor, PlanExecutor::Deleter>> getOplogStartHack(
     boost::optional<RecordId> startLoc = boost::none;
 
     // See if the RecordStore supports the oplogStartHack
-    StatusWith<RecordId> goal = oploghack::keyForOptime(*minTs);
+    StatusWith<RecordId> goal =
+        oploghack::keyForOptime(*minTs, collection->getRecordStore()->oplogKeyVersion());
     if (goal.isOK()) {
         startLoc = collection->getRecordStore()->oplogStartHack(opCtx, goal.getValue());
     }

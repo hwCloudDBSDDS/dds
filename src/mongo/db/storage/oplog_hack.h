@@ -34,6 +34,7 @@
 #include "mongo/base/status_with.h"
 
 namespace mongo {
+class BSONObj;
 class RecordId;
 class Timestamp;
 
@@ -83,6 +84,17 @@ StatusWith<RecordId> keyForOptime(const Timestamp& opTime, OplogKeyVersion versi
  * Timestamp(key.repr()), which hard-codes the v1 packing.
  */
 Timestamp oplogKeyToOptime(RecordId key, OplogKeyVersion version);
+
+/**
+ * Parses the "oplogKeyExtractionVersion" field of an oplog table's WiredTiger app_metadata
+ * into its key encoding version.
+ *
+ * Fail-closed: a missing or non-numeric field raises 39998 (a persisted oplog table without a
+ * readable encoding version must never be opened with a guessed encoding -- a v2 table whose
+ * metadata was lost would otherwise have every key decoded with the v1 packing); an unknown
+ * numeric value raises 40804.
+ */
+OplogKeyVersion parseOplogKeyExtractionVersion(const BSONObj& appMetadata);
 
 /**
  * data and len must be the arguments from RecordStore::insert() on an oplog collection.

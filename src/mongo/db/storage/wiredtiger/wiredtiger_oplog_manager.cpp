@@ -33,6 +33,7 @@
 
 #include <cstring>
 
+#include "mongo/db/storage/oplog_hack.h"
 #include "mongo/db/storage/wiredtiger/wiredtiger_kv_engine.h"
 #include "mongo/db/storage/wiredtiger/wiredtiger_oplog_manager.h"
 #include "mongo/db/storage/wiredtiger/wiredtiger_util.h"
@@ -66,7 +67,8 @@ void WiredTigerOplogManager::start(OperationContext* opCtx,
         // event of a secondary crashing, replication recovery will truncate the oplog, resetting
         // visibility to the truncate point. In the event of a primary crashing, it will perform
         // rollback before servicing oplog reads.
-        auto oplogVisibility = Timestamp(_oplogMaxAtStartup.repr());
+        auto oplogVisibility = oploghack::oplogKeyToOptime(
+            _oplogMaxAtStartup, oplogRecordStore->oplogKeyVersion());
         setOplogReadTimestamp(oplogVisibility);
         LOG(1) << "Setting oplog visibility at startup. Val: " << oplogVisibility;
     } else {
@@ -144,8 +146,17 @@ void WiredTigerOplogManager::waitForAllEarlierOplogWritesToBeVisible(
         // currentLatestVisibleTimestamp might be Timestamp "1" if there are no oplog documents
         // inserted since the last mongod restart.  In this case, we need to simulate what timestamp
         // the last oplog document had when it was written, which is the _oplogMaxAtStartup value.
+        // The visibility timestamp lives in Timestamp space (asULL); re-encode it into this
+        // table's oplog key space so the comparison below stays within one encoding. For v1
+        // tables this is identical to the previous RecordId(ull) reconstruction.
+        auto visibleKey = oploghack::keyForOptime(
+            Timestamp(currentLatestVisibleTimestamp), oplogRecordStore->oplogKeyVersion());
         RecordId latestVisible =
-            std::max(RecordId(currentLatestVisibleTimestamp), _oplogMaxAtStartup);
+            visibleKey.isOK()
+                ? std::max(visibleKey.getValue(), _oplogMaxAtStartup)
+                // Unreachable for any value this manager publishes; keep the raw
+                // reconstruction if an out-of-range visibility timestamp ever appears.
+                : RecordId(static_cast<int64_t>(currentLatestVisibleTimestamp));
         if (latestVisible < waitingFor) {
             LOG(2) << "Operation is waiting for " << waitingFor << "; latestVisible is "
                    << currentLatestVisibleTimestamp << " oplogMaxAtStartup is "

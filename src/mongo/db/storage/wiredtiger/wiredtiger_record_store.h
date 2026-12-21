@@ -39,6 +39,7 @@
 #include "mongo/db/catalog/collection_options.h"
 #include "mongo/db/storage/capped_callback.h"
 #include "mongo/db/storage/kv/kv_prefix.h"
+#include "mongo/db/storage/oplog_hack.h"
 #include "mongo/db/storage/record_store.h"
 #include "mongo/db/storage/wiredtiger/wiredtiger_kv_engine.h"
 #include "mongo/db/storage/wiredtiger/wiredtiger_recovery_unit.h"
@@ -219,6 +220,10 @@ public:
     virtual boost::optional<RecordId> oplogStartHack(OperationContext* opCtx,
                                                      const RecordId& startingPosition) const;
 
+    oploghack::OplogKeyVersion oplogKeyVersion() const override {
+        return _oplogKeyVersion;
+    }
+
     virtual Status oplogDiskLocRegister(OperationContext* opCtx,
                                         const Timestamp& opTime,
                                         bool orderedCommit);
@@ -304,6 +309,13 @@ private:
                           const Timestamp* timestamps,
                           size_t nRecords);
 
+    /**
+     * Decodes an oplog RecordId key to the optime it represents, using this table's encoding.
+     * Non-oplog record stores never contain encoded oplog keys, so callers outside the oplog
+     * paths should not use this.
+     */
+    Timestamp _oplogKeyToOptime(const RecordId& key) const;
+
     RecordId _nextId();
     void _setId(RecordId id);
     bool cappedAndNeedDelete() const;
@@ -341,6 +353,10 @@ private:
     const bool _isEphemeral;
     // True if the namespace of this record store starts with "local.oplog.", and false otherwise.
     const bool _isOplog;
+    // The oplog key encoding this table uses, loaded once from the table's app_metadata in the
+    // constructor (oplog record stores only; stays kV1 otherwise). Immutable after
+    // construction, so readers need no lock.
+    oploghack::OplogKeyVersion _oplogKeyVersion{oploghack::OplogKeyVersion::kV1};
     int64_t _cappedMaxSize;
     const int64_t _cappedMaxSizeSlack;  // when to start applying backpressure
     const int64_t _cappedMaxDocs;

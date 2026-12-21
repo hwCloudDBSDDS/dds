@@ -81,11 +81,11 @@ static const int kMaximumRecordStoreVersion = 1;
 MONGO_STATIC_ASSERT(kCurrentRecordStoreVersion >= kMinimumRecordStoreVersion);
 MONGO_STATIC_ASSERT(kCurrentRecordStoreVersion <= kMaximumRecordStoreVersion);
 
-void checkOplogFormatVersion(OperationContext* opCtx, const std::string& uri) {
+oploghack::OplogKeyVersion loadOplogKeyVersion(OperationContext* opCtx, const std::string& uri) {
     StatusWith<BSONObj> appMetadata = WiredTigerUtil::getApplicationMetadata(opCtx, uri);
     fassert(39999, appMetadata);
 
-    fassertNoTrace(39998, appMetadata.getValue().getIntField("oplogKeyExtractionVersion") == 1);
+    return oploghack::parseOplogKeyExtractionVersion(appMetadata.getValue());
 }
 }  // namespace
 
@@ -194,7 +194,7 @@ void WiredTigerRecordStore::OplogStones::awaitHasExcessStonesOrDead() {
                     : Timestamp::min();
                 auto stone = _stones.front();
                 invariant(stone.lastRecord.isNormal());
-                if (static_cast<std::uint64_t>(stone.lastRecord.repr()) <
+                if (_rs->_oplogKeyToOptime(stone.lastRecord).asULL() <
                     persistedTimestamp.asULL()) {
                     break;
                 }
@@ -341,7 +341,7 @@ void WiredTigerRecordStore::OplogStones::_calculateStonesByScanning(OperationCon
         int64_t newCurrentBytes = _currentBytes.addAndFetch(record->data.size());
         if (newCurrentBytes >= _minBytesPerStone) {
             LOG(1) << "Placing a marker at optime "
-                   << Timestamp(record->id.repr()).toStringPretty();
+                   << _rs->_oplogKeyToOptime(record->id).toStringPretty();
 
             OplogStones::Stone stone = {_currentRecords.swap(0), _currentBytes.swap(0), record->id};
             _stones.push_back(stone);
@@ -371,7 +371,7 @@ void WiredTigerRecordStore::OplogStones::_calculateStonesBySampling(OperationCon
             _calculateStonesByScanning(opCtx);
             return;
         }
-        earliestOpTime = Timestamp(record->id.repr());
+        earliestOpTime = _rs->_oplogKeyToOptime(record->id);
     }
 
     {
@@ -385,7 +385,7 @@ void WiredTigerRecordStore::OplogStones::_calculateStonesBySampling(OperationCon
             _calculateStonesByScanning(opCtx);
             return;
         }
-        latestOpTime = Timestamp(record->id.repr());
+        latestOpTime = _rs->_oplogKeyToOptime(record->id);
     }
 
     log() << "Sampling from the oplog between " << earliestOpTime.toStringPretty() << " and "
@@ -427,7 +427,8 @@ void WiredTigerRecordStore::OplogStones::_calculateStonesBySampling(OperationCon
         int sampleIndex = kRandomSamplesPerStone * i - 1;
         RecordId lastRecord = oplogEstimates[sampleIndex];
 
-        log() << "Placing a marker at optime " << Timestamp(lastRecord.repr()).toStringPretty();
+        log() << "Placing a marker at optime "
+              << _rs->_oplogKeyToOptime(lastRecord).toStringPretty();
         OplogStones::Stone stone = {estRecordsPerStone, estBytesPerStone, lastRecord};
         _stones.push_back(stone);
     }
@@ -619,6 +620,10 @@ StatusWith<std::string> WiredTigerRecordStore::generateCreateString(
     return StatusWith<std::string>(ss);
 }
 
+Timestamp WiredTigerRecordStore::_oplogKeyToOptime(const RecordId& key) const {
+    return oploghack::oplogKeyToOptime(key, _oplogKeyVersion);
+}
+
 WiredTigerRecordStore::WiredTigerRecordStore(WiredTigerKVEngine* kvEngine,
                                              OperationContext* ctx,
                                              Params params)
@@ -667,7 +672,7 @@ WiredTigerRecordStore::WiredTigerRecordStore(WiredTigerKVEngine* kvEngine,
     }
 
     if (_isOplog) {
-        checkOplogFormatVersion(ctx, _uri);
+        _oplogKeyVersion = loadOplogKeyVersion(ctx, _uri);
         // The oplog always needs to be marked for size adjustment since it is journaled and also
         // may change during replication recovery (if truncated).
         sizeRecoveryState(getGlobalServiceContext())
@@ -1141,7 +1146,7 @@ void WiredTigerRecordStore::reclaimOplog(OperationContext* opCtx, Timestamp pers
     while (auto stone = _oplogStones->peekOldestStoneIfNeeded()) {
         invariant(stone->lastRecord.isNormal());
 
-        if (static_cast<std::uint64_t>(stone->lastRecord.repr()) >= persistedTimestamp.asULL()) {
+        if (_oplogKeyToOptime(stone->lastRecord).asULL() >= persistedTimestamp.asULL()) {
             // Do not truncate oplogs needed for replication recovery.
             return;
         }
@@ -1224,8 +1229,8 @@ Status WiredTigerRecordStore::_insertRecords(OperationContext* opCtx,
     for (size_t i = 0; i < nRecords; i++) {
         auto& record = records[i];
         if (_isOplog) {
-            StatusWith<RecordId> status =
-                oploghack::extractKey(record.data.data(), record.data.size());
+            StatusWith<RecordId> status = oploghack::extractKey(
+                record.data.data(), record.data.size(), _oplogKeyVersion);
             if (!status.isOK())
                 return status.getStatus();
             record.id = status.getValue();
@@ -1243,12 +1248,14 @@ Status WiredTigerRecordStore::_insertRecords(OperationContext* opCtx,
         Timestamp ts;
         if (timestamps[i].isNull() && _isOplog) {
             // If the timestamp is 0, that probably means someone inserted a document directly
-            // into the oplog.  In this case, use the RecordId as the timestamp, since they are
-            // one and the same. Setting this transaction to be unordered will trigger a journal
+            // into the oplog.  In this case, use the optime the RecordId decodes to as the
+            // timestamp: for v1 keys the RecordId repr is literally the packed timestamp
+            // (upstream behavior); for v2 keys this keeps the commit timestamp in Timestamp
+            // space. Setting this transaction to be unordered will trigger a journal
             // flush. Because these are direct writes into the oplog, the machinery to trigger a
             // journal flush is bypassed. A followup oplog read will require a fresh visibility
             // value to make progress.
-            ts = Timestamp(record.id.repr());
+            ts = _oplogKeyToOptime(record.id);
             opCtx->recoveryUnit()->setOrderedCommit(false);
         } else {
             ts = timestamps[i];
@@ -1291,7 +1298,7 @@ bool WiredTigerRecordStore::isOpHidden_forTest(const RecordId& id) const {
     invariant(id.repr() > 0);
     invariant(_kvEngine->getOplogManager()->isRunning());
     return _kvEngine->getOplogManager()->getOplogReadTimestamp() <
-        static_cast<std::uint64_t>(id.repr());
+        _oplogKeyToOptime(id).asULL();
 }
 
 bool WiredTigerRecordStore::haveCappedWaiters() {
@@ -1762,7 +1769,7 @@ void WiredTigerRecordStore::cappedTruncateAfter(OperationContext* opCtx,
             recordsRemoved++;
             bytesRemoved += record->data.size();
             LOG(logLevel) << "Record id to delete for truncation of '" << _ns << "': " << record->id
-                          << " (" << Timestamp(record->id.repr()) << ")";
+                          << " (" << _oplogKeyToOptime(record->id) << ")";
         } while ((record = cursor->next()));
     }
 
@@ -1775,7 +1782,7 @@ void WiredTigerRecordStore::cappedTruncateAfter(OperationContext* opCtx,
     setKey(start, firstRemovedId);
 
     LOG(logLevel) << "Truncating collection '" << _ns << "' from " << firstRemovedId << " ("
-                  << Timestamp(firstRemovedId.repr()) << ")"
+                  << _oplogKeyToOptime(firstRemovedId) << ")"
                   << " to the end. Number of records to delete: " << recordsRemoved;
 
     WT_SESSION* session = WiredTigerRecoveryUnit::get(opCtx)->getSession()->getSession();
@@ -1789,7 +1796,7 @@ void WiredTigerRecordStore::cappedTruncateAfter(OperationContext* opCtx,
     if (_isOplog) {
         // Immediately rewind visibility to our truncation point, to prevent new
         // transactions from appearing.
-        Timestamp truncTs(lastKeptId.repr());
+        Timestamp truncTs = _oplogKeyToOptime(lastKeptId);
         LOG(logLevel) << "Rewinding oplog visibility point to " << truncTs << " after truncation.";
 
         if (!serverGlobalParams.enableMajorityReadConcern) {

@@ -161,6 +161,60 @@ TEST(OplogKeyVersion, KeyForOptimeRejectsUnknownVersion) {
     ASSERT_EQUALS(ErrorCodes::BadValue, key.getStatus().code());
 }
 
+TEST(OplogKeyVersion, ParseMetadataMissingFieldFailsClosed) {
+    // A persisted oplog table without a readable encoding version must never be opened with a
+    // guessed encoding; 39998 is the fork's ops-recognized gate code.
+    ASSERT_THROWS_CODE(parseOplogKeyExtractionVersion(BSONObj()), DBException, 39998);
+}
+
+TEST(OplogKeyVersion, ParseMetadataNonNumericFieldFailsClosed) {
+    ASSERT_THROWS_CODE(
+        parseOplogKeyExtractionVersion(BSON("oplogKeyExtractionVersion" << "bogus")),
+        DBException,
+        39998);
+}
+
+TEST(OplogKeyVersion, ParseMetadataOneYieldsV1) {
+    ASSERT_EQUALS(static_cast<int>(OplogKeyVersion::kV1),
+                  static_cast<int>(parseOplogKeyExtractionVersion(
+                      BSON("oplogKeyExtractionVersion" << 1))));
+}
+
+TEST(OplogKeyVersion, ParseMetadataTwoYieldsV2) {
+    ASSERT_EQUALS(static_cast<int>(OplogKeyVersion::kV2),
+                  static_cast<int>(parseOplogKeyExtractionVersion(
+                      BSON("oplogKeyExtractionVersion" << 2))));
+}
+
+TEST(OplogKeyVersion, ParseMetadataNumberLongTwoYieldsV2) {
+    ASSERT_EQUALS(
+        static_cast<int>(OplogKeyVersion::kV2),
+        static_cast<int>(parseOplogKeyExtractionVersion(
+            BSON("oplogKeyExtractionVersion" << NumberLong(2)))));
+}
+
+TEST(OplogKeyVersion, ParseMetadataZeroFailsClosed) {
+    ASSERT_THROWS_CODE(
+        parseOplogKeyExtractionVersion(BSON("oplogKeyExtractionVersion" << 0)),
+        DBException,
+        40804);
+}
+
+TEST(OplogKeyVersion, ParseMetadataThreeFailsClosed) {
+    ASSERT_THROWS_CODE(
+        parseOplogKeyExtractionVersion(BSON("oplogKeyExtractionVersion" << 3)),
+        DBException,
+        40804);
+}
+
+TEST(OplogKeyVersion, ParseMetadataNonIntegralDoubleFailsClosed) {
+    // safeNumberLong() would silently truncate 1.5 into kV1; the parse must refuse it first.
+    ASSERT_THROWS_CODE(
+        parseOplogKeyExtractionVersion(BSON("oplogKeyExtractionVersion" << 1.5)),
+        DBException,
+        40804);
+}
+
 }  // namespace
 }  // namespace oploghack
 }  // namespace mongo

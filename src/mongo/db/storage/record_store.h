@@ -36,6 +36,7 @@
 #include "mongo/bson/mutable/damage_vector.h"
 #include "mongo/db/exec/collection_scan_common.h"
 #include "mongo/db/record_id.h"
+#include "mongo/db/storage/oplog_hack.h"
 #include "mongo/db/storage/record_data.h"
 #include "mongo/db/storage/record_fetcher.h"
 
@@ -612,6 +613,16 @@ public:
     virtual boost::optional<RecordId> oplogStartHack(OperationContext* opCtx,
                                                      const RecordId& startingPosition) const {
         return boost::none;
+    }
+
+    /**
+     * Returns the oplog key encoding used by this record store's oplog table. Record stores
+     * that are not the oplog never contain encoded oplog keys and always use the v1 encoding,
+     * which is what the default implementation returns, so callers may dispatch on this value
+     * for any collection without special-casing.
+     */
+    virtual oploghack::OplogKeyVersion oplogKeyVersion() const {
+        return oploghack::OplogKeyVersion::kV1;
     }
 
     /**

@@ -29,6 +29,7 @@
 
 #include "mongo/db/storage/oplog_hack.h"
 
+#include <cmath>
 #include <limits>
 
 #include "mongo/bson/bson_validate.h"
@@ -122,6 +123,38 @@ Timestamp oplogKeyToOptime(RecordId key, OplogKeyVersion version) {
     // stay a catchable, testable error.
     uassert(40801,
             str::stream() << "Unknown oplog key encoding version: " << static_cast<int>(version),
+            false);
+}
+
+OplogKeyVersion parseOplogKeyExtractionVersion(const BSONObj& appMetadata) {
+    // Fail closed on a missing or non-numeric field: a missing field yields an eoo() element,
+    // which is not a number. Thrown, not fassert: in the record store constructor this
+    // surfaces as a clean startup failure instead of an abort, with the fork's
+    // ops-recognized 39998 code preserved.
+    const BSONElement elem = appMetadata["oplogKeyExtractionVersion"];
+    if (!elem.isNumber())
+        uassert(39998,
+                "oplog table app_metadata has no numeric oplogKeyExtractionVersion field",
+                false);
+
+    // safeNumberLong() would silently truncate a fractional double into a supported version;
+    // refuse it before the conversion.
+    if (elem.type() == NumberDouble) {
+        const double asDouble = elem.numberDouble();
+        uassert(40804,
+                str::stream() << "oplogKeyExtractionVersion must be a whole number, got "
+                              << asDouble,
+                asDouble == std::floor(asDouble));
+    }
+
+    const long long version = elem.safeNumberLong();
+    if (version == static_cast<long long>(OplogKeyVersion::kV1))
+        return OplogKeyVersion::kV1;
+    if (version == static_cast<long long>(OplogKeyVersion::kV2))
+        return OplogKeyVersion::kV2;
+
+    uassert(40804,
+            str::stream() << "Unsupported oplogKeyExtractionVersion: " << version,
             false);
 }
 
