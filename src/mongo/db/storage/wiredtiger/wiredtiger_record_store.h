@@ -311,8 +311,9 @@ private:
 
     /**
      * Decodes an oplog RecordId key to the optime it represents, using this table's encoding.
-     * Non-oplog record stores never contain encoded oplog keys, so callers outside the oplog
-     * paths should not use this.
+     * cappedTruncateAfter() also calls this on non-oplog capped collections for its log lines;
+     * that is safe because non-oplog record stores always keep the kV1 encoding, under which
+     * the decode is bit-identical to reconstructing the timestamp from the key's raw bits.
      */
     Timestamp _oplogKeyToOptime(const RecordId& key) const;
 

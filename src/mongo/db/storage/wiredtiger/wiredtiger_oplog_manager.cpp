@@ -151,12 +151,12 @@ void WiredTigerOplogManager::waitForAllEarlierOplogWritesToBeVisible(
         // tables this is identical to the previous RecordId(ull) reconstruction.
         auto visibleKey = oploghack::keyForOptime(
             Timestamp(currentLatestVisibleTimestamp), oplogRecordStore->oplogKeyVersion());
-        RecordId latestVisible =
-            visibleKey.isOK()
-                ? std::max(visibleKey.getValue(), _oplogMaxAtStartup)
-                // Unreachable for any value this manager publishes; keep the raw
-                // reconstruction if an out-of-range visibility timestamp ever appears.
-                : RecordId(static_cast<int64_t>(currentLatestVisibleTimestamp));
+        // Fail closed rather than fall back: reconstructing an out-of-range value with the raw
+        // v1 packing would decode on a v2 table to a ~doubled timestamp, releasing waiters before
+        // their oplog entries become visible. Values published here are LogicalClock-minted and
+        // in range for both encodings.
+        invariant(visibleKey.isOK());
+        RecordId latestVisible = std::max(visibleKey.getValue(), _oplogMaxAtStartup);
         if (latestVisible < waitingFor) {
             LOG(2) << "Operation is waiting for " << waitingFor << "; latestVisible is "
                    << currentLatestVisibleTimestamp << " oplogMaxAtStartup is "
