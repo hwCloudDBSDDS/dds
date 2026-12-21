@@ -39,6 +39,7 @@
 #include "mongo/db/service_context.h"
 #include "mongo/db/time_proof_service.h"
 #include "mongo/util/log.h"
+#include "mongo/util/str.h"
 
 namespace mongo {
 
@@ -60,8 +61,8 @@ MONGO_EXPORT_STARTUP_SERVER_PARAMETER(maxAcceptableLogicalClockDriftSecs,
 namespace {
 const auto getLogicalClock = ServiceContext::declareDecoration<std::unique_ptr<LogicalClock>>();
 
-bool lessThanOrEqualToMaxPossibleTime(LogicalTime time, uint64_t nTicks) {
-    return time.asTimestamp().getSecs() <= LogicalClock::kMaxSignedInt &&
+bool lessThanOrEqualToMaxPossibleTime(LogicalTime time, uint64_t nTicks, uint32_t maxSecs) {
+    return time.asTimestamp().getSecs() <= maxSecs &&
         time.asTimestamp().getInc() <= (LogicalClock::kMaxSignedInt - nTicks);
 }
 }
@@ -141,7 +142,7 @@ LogicalTime LogicalClock::reserveTicks(uint64_t nTicks) {
 
     uassert(40482,
             "cluster time cannot be advanced beyond its maximum value",
-            lessThanOrEqualToMaxPossibleTime(clusterTime, nTicks));
+            lessThanOrEqualToMaxPossibleTime(clusterTime, nTicks, _maxSupportedSecs));
 
     // Save the next cluster time.
     clusterTime.addTicks(1);
@@ -162,11 +163,25 @@ void LogicalClock::setClusterTimeFromTrustedSource(LogicalTime newTime) {
 
     uassert(40483,
             "cluster time cannot be advanced beyond its maximum value",
-            lessThanOrEqualToMaxPossibleTime(newTime, 0));
+            lessThanOrEqualToMaxPossibleTime(newTime, 0, _maxSupportedSecs));
 
     if (newTime > _clusterTime) {
         _clusterTime = newTime;
     }
+}
+
+void LogicalClock::setMaxSupportedSecs(uint32_t maxSecs) {
+    stdx::lock_guard<stdx::mutex> lock(_mutex);
+
+    uassert(40802,
+            "Cannot lower the maximum supported cluster time seconds",
+            maxSecs >= _maxSupportedSecs);
+    uassert(40803,
+            str::stream() << "Requested maximum supported seconds " << maxSecs
+                          << " exceeds the representable range",
+            maxSecs <= kMaxUnsignedSecs);
+
+    _maxSupportedSecs = maxSecs;
 }
 
 Status LogicalClock::_passesRateLimiter_inlock(LogicalTime newTime) {
@@ -186,7 +201,7 @@ Status LogicalClock::_passesRateLimiter_inlock(LogicalTime newTime) {
 
     uassert(40484,
             "cluster time cannot be advanced beyond its maximum value",
-            lessThanOrEqualToMaxPossibleTime(newTime, 0));
+            lessThanOrEqualToMaxPossibleTime(newTime, 0, _maxSupportedSecs));
 
     return Status::OK();
 }

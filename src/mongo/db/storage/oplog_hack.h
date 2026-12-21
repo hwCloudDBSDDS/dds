@@ -38,15 +38,50 @@ class Timestamp;
 namespace oploghack {
 
 /**
+ * Oplog RecordId key encodings.
+ *
+ * kV1 (upstream 4.0): repr = (secs << 32) | inc. The record store keys are signed int64, so
+ * the top secs bit would collide with the sign bit; secs is therefore capped at INT32_MAX,
+ * which makes 2038-01-19T03:14:07Z a hard ceiling for the v1 encoding.
+ *
+ * kV2: repr = (secs << 31) | (inc & 0x7FFFFFFF). Bit 63 is always clear, so keys stay
+ * positive and ordered under the record store's signed int64 ordering for the full unsigned
+ * secs range (ceiling 2106). inc is carried in 31 bits; LogicalClock::reserveTicks rolls the
+ * seconds forward before inc can overflow.
+ *
+ * The encoding of an existing oplog table is persisted in the WiredTiger app_metadata field
+ * "oplogKeyExtractionVersion". The two encodings order differently, so they must never be
+ * mixed within one table; moving a table between encodings requires the startup migration.
+ */
+enum class OplogKeyVersion : int { kV1 = 1, kV2 = 2 };
+
+/**
  * Converts Timestamp to a RecordId in an unspecified manor that is safe to use as the key to
  * in a RecordStore.
  */
 StatusWith<RecordId> keyForOptime(const Timestamp& opTime);
 
 /**
+ * Versioned form of keyForOptime().
+ */
+StatusWith<RecordId> keyForOptime(const Timestamp& opTime, OplogKeyVersion version);
+
+/**
+ * Inverse of keyForOptime(): decodes a RecordId that was produced by the given encoding back
+ * to the Timestamp it represents. Callers must use this instead of constructing
+ * Timestamp(key.repr()), which hard-codes the v1 packing.
+ */
+Timestamp oplogKeyToOptime(RecordId key, OplogKeyVersion version);
+
+/**
  * data and len must be the arguments from RecordStore::insert() on an oplog collection.
  */
 StatusWith<RecordId> extractKey(const char* data, int len);
+
+/**
+ * Versioned form of extractKey().
+ */
+StatusWith<RecordId> extractKey(const char* data, int len, OplogKeyVersion version);
 
 }  // namespace oploghack
 }  // namespace mongo

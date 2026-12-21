@@ -311,3 +311,12 @@ env.CppUnitTest(
         '$BUILD_DIR/mongo/base',
         ]
 )
+
+env.CppUnitTest(
+    target='oplog_hack_test',
+    source='oplog_hack_test.cpp',
+    LIBDEPS=[
+        'oplog_hack',
+        '$BUILD_DIR/mongo/base',
+    ]
+)

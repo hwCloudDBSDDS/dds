@@ -331,5 +331,59 @@ TEST_F(LogicalClockTest, RejectsLogicalTimesGreaterThanMaxTime) {
     ASSERT_TRUE(getClock()->getClusterTime() == LogicalTime());
 }
 
+// --- Y2038 v2 oplog-key encoding support --------------------------------------------
+//
+// The v1 encoding caps oplog keys at signed int32 seconds (2038-01-19T03:14:07Z); the clock's
+// seconds ceiling defaults to the same value so cluster time can never outgrow the keys the
+// v1 oplog table can hold. After the oplog table has been migrated to encoding v2, startup
+// raises the ceiling via setMaxSupportedSecs(); the tests below pin both states.
+
+// Red test for the Y2038 hard ceiling (uassert 40482): with the default (v1) ceiling, a wall
+// clock past 2038-01-19T03:14:07Z must refuse to mint cluster time.
+TEST_F(LogicalClockTest, DefaultCeilingRejectsWallClockPast2038) {
+    unsigned maxVal = LogicalClock::kMaxSignedInt;
+    setMockClockSourceTime(Date_t::fromDurationSinceEpoch(Seconds(maxVal + 1)));
+
+    resetClock();
+    ASSERT_THROWS(getClock()->reserveTicks(1), std::exception);
+    ASSERT_EQ(getClock()->getClusterTime(), LogicalTime());
+}
+
+// Raising the ceiling to the v2 range lets the clock mint cluster time past the 2038 boundary.
+TEST_F(LogicalClockTest, RaisedCeilingMintsPast2038) {
+    unsigned maxVal = LogicalClock::kMaxSignedInt;
+    setMockClockSourceTime(Date_t::fromDurationSinceEpoch(Seconds(maxVal + 1)));
+
+    resetClock()->setMaxSupportedSecs(LogicalClock::kMaxUnsignedSecs);
+
+    auto ts = getClock()->reserveTicks(1).asTimestamp();
+    ASSERT_EQ(ts.getSecs(), maxVal + 1u);
+    ASSERT_EQ(ts.getInc(), 1u);
+}
+
+// The raised ceiling also unlocks trusted-source initialization beyond the v1 range (40483).
+TEST_F(LogicalClockTest, RaisedCeilingAcceptsTrustedSourcePast2038) {
+    unsigned maxVal = LogicalClock::kMaxSignedInt;
+
+    resetClock()->setMaxSupportedSecs(LogicalClock::kMaxUnsignedSecs);
+    getClock()->setClusterTimeFromTrustedSource(buildLogicalTime(maxVal + 1, 0));
+    ASSERT_EQ(getClock()->getClusterTime(), buildLogicalTime(maxVal + 1, 0));
+}
+
+// The ceiling can be raised stepwise but never lowered, so a running clock cannot regress into
+// the v1 range after the oplog table has moved to v2. Re-setting the same ceiling is idempotent.
+TEST_F(LogicalClockTest, CeilingCannotBeLowered) {
+    auto* clock = resetClock();
+    clock->setMaxSupportedSecs(LogicalClock::kMaxUnsignedSecs);
+    ASSERT_THROWS(clock->setMaxSupportedSecs(LogicalClock::kMaxSignedInt), std::exception);
+    clock->setMaxSupportedSecs(LogicalClock::kMaxUnsignedSecs);
+}
+
+// A ceiling beyond the representable range is rejected (40803).
+TEST_F(LogicalClockTest, CeilingAboveRepresentableRangeIsRejected) {
+    auto* clock = resetClock();
+    ASSERT_THROWS(clock->setMaxSupportedSecs(0xFFFFFFFFu), std::exception);
+}
+
 }  // unnamed namespace
 }  // namespace mongo

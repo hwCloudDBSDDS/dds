@@ -48,6 +48,12 @@ public:
 
     static const uint32_t kMaxSignedInt = ((1U << 31) - 1);
 
+    // Seconds ceiling for the v2 oplog-key encoding (full unsigned seconds, minus the final
+    // representable second so that oplog RecordId keys can never collide with RecordId::max()).
+    // Raised at startup once the local oplog table has been confirmed or migrated to encoding
+    // v2; see setMaxSupportedSecs().
+    static const uint32_t kMaxUnsignedSecs = 0xFFFFFFFEU;
+
     static constexpr Seconds kMaxAcceptableLogicalClockDriftSecs =
         Seconds(365 * 24 * 60 * 60);  // 1 year
 
@@ -89,6 +95,15 @@ public:
     void setClusterTimeFromTrustedSource(LogicalTime newTime);
 
     /**
+     * Raises the maximum cluster time seconds value this clock will mint or accept. Defaults to
+     * kMaxSignedInt (v1 oplog-key encoding semantics: 2038-01-19 ceiling). Must be raised only
+     * during startup, after the local oplog table has been confirmed or migrated to encoding v2,
+     * because oplog entries minted beyond the v1 range cannot be keyed by a v1-encoded oplog
+     * table. Lowering the ceiling is rejected so that a running clock can never regress.
+     */
+    void setMaxSupportedSecs(uint32_t maxSecs);
+
+    /**
      * Returns true if the clock is enabled and can be used. Defaults to true.
      */
     bool isEnabled() const;
@@ -108,10 +123,11 @@ private:
 
     ServiceContext* const _service;
 
-    // The mutex protects _clusterTime and _isEnabled.
+    // The mutex protects _clusterTime, _isEnabled and _maxSupportedSecs.
     mutable stdx::mutex _mutex;
     LogicalTime _clusterTime;
     bool _isEnabled{true};
+    uint32_t _maxSupportedSecs{kMaxSignedInt};
 };
 
 }  // namespace mongo

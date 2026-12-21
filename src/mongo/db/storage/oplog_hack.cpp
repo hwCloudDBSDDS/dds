@@ -37,10 +37,23 @@
 #include "mongo/bson/timestamp.h"
 #include "mongo/db/jsobj.h"
 #include "mongo/db/record_id.h"
+#include "mongo/util/assert_util.h"
 #include "mongo/util/debug_util.h"
+#include "mongo/util/log.h"
+#include "mongo/util/str.h"
 
 namespace mongo {
 namespace oploghack {
+
+namespace {
+
+RecordId makeOplogKeyV2(uint32_t secs, uint32_t inc) {
+    invariant(inc <= uint32_t(std::numeric_limits<int32_t>::max()));
+    return RecordId(
+        static_cast<int64_t>((uint64_t(secs) << 31) | uint32_t(inc & 0x7FFFFFFFu)));
+}
+
+}  // namespace
 
 StatusWith<RecordId> keyForOptime(const Timestamp& opTime) {
     // Make sure secs and inc wouldn't be negative if treated as signed. This ensures that they
@@ -61,10 +74,56 @@ StatusWith<RecordId> keyForOptime(const Timestamp& opTime) {
     return StatusWith<RecordId>(out);
 }
 
+StatusWith<RecordId> keyForOptime(const Timestamp& opTime, OplogKeyVersion version) {
+    switch (version) {
+        case OplogKeyVersion::kV1:
+            // v1 keeps the upstream packing and its INT32_MAX secs ceiling verbatim.
+            return keyForOptime(opTime);
+        case OplogKeyVersion::kV2:
+            break;
+        default:
+            return StatusWith<RecordId>(
+                ErrorCodes::BadValue,
+                str::stream() << "Unsupported oplog key encoding version: "
+                              << static_cast<int>(version));
+    }
+
+    // v2 carries inc in 31 bits; the LogicalClock rolls seconds forward before inc overflows.
+    if (opTime.getInc() > uint32_t(std::numeric_limits<int32_t>::max()))
+        return StatusWith<RecordId>(ErrorCodes::BadValue, "ts inc too high");
+
+    const RecordId out = makeOplogKeyV2(opTime.getSecs(), opTime.getInc());
+    if (out <= RecordId::min())
+        return StatusWith<RecordId>(ErrorCodes::BadValue, "ts too low");
+    // Rejects the final representable key (secs=UINT32_MAX with max inc == RecordId::max()).
+    if (out >= RecordId::max())
+        return StatusWith<RecordId>(ErrorCodes::BadValue, "ts too high");
+
+    return StatusWith<RecordId>(out);
+}
+
+Timestamp oplogKeyToOptime(RecordId key, OplogKeyVersion version) {
+    const uint64_t repr = static_cast<uint64_t>(key.repr());
+    switch (version) {
+        case OplogKeyVersion::kV1:
+            return Timestamp(static_cast<uint32_t>(repr >> 32), static_cast<uint32_t>(repr));
+        case OplogKeyVersion::kV2:
+            return Timestamp(static_cast<uint32_t>(repr >> 31),
+                             static_cast<uint32_t>(repr & 0x7FFFFFFFu));
+    }
+
+    severe() << "Unknown oplog key encoding version: " << static_cast<int>(version);
+    fassertFailed(40801);
+}
+
 /**
  * data and len must be the arguments from RecordStore::insert() on an oplog collection.
  */
 StatusWith<RecordId> extractKey(const char* data, int len) {
+    return extractKey(data, len, OplogKeyVersion::kV1);
+}
+
+StatusWith<RecordId> extractKey(const char* data, int len, OplogKeyVersion version) {
     // Use the latest BSON validation version. Oplog entries are allowed to contain decimal data
     // even if decimal is disabled.
     DEV invariant(validateBSON(data, len, BSONVersion::kLatest).isOK());
@@ -76,7 +135,7 @@ StatusWith<RecordId> extractKey(const char* data, int len) {
     if (elem.type() != bsonTimestamp)
         return StatusWith<RecordId>(ErrorCodes::BadValue, "ts must be a Timestamp");
 
-    return keyForOptime(elem.timestamp());
+    return keyForOptime(elem.timestamp(), version);
 }
 
 }  // namespace oploghack
