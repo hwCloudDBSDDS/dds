@@ -75,6 +75,7 @@
 #include "mongo/db/storage/wiredtiger/wiredtiger_extensions.h"
 #include "mongo/db/storage/wiredtiger/wiredtiger_global_options.h"
 #include "mongo/db/storage/wiredtiger/wiredtiger_index.h"
+#include "mongo/db/storage/wiredtiger/wiredtiger_oplog_migration.h"
 #include "mongo/db/storage/wiredtiger/wiredtiger_record_store.h"
 #include "mongo/db/storage/wiredtiger/wiredtiger_recovery_unit.h"
 #include "mongo/db/storage/wiredtiger/wiredtiger_session_cache.h"
@@ -532,6 +533,14 @@ WiredTigerKVEngine::WiredTigerKVEngine(const std::string& canonicalName,
     }
 
     _sessionCache.reset(new WiredTigerSessionCache(this));
+
+    if (!_readOnly && !_ephemeral && !repair) {
+        // Recover from interrupted migrations and upgrade v1 oplog tables to the v2 key
+        // encoding before anything can open them. This runs while no MongoDB-level
+        // collection exists and no background journal/checkpoint thread has started.
+        // See docs/features/F001-y2038-oplog-key-v2.md (slice 3).
+        migrateOplogKeyVersions(_conn, path);
+    }
 
     if (_durable && !_ephemeral) {
         _journalFlusher = stdx::make_unique<WiredTigerJournalFlusher>(_sessionCache.get());

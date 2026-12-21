@@ -605,7 +605,8 @@ StatusWith<std::string> WiredTigerRecordStore::generateCreateString(
     // Record store metadata
     ss << ",app_metadata=(formatVersion=" << kCurrentRecordStoreVersion;
     if (NamespaceString::oplog(ns)) {
-        ss << ",oplogKeyExtractionVersion=1";
+        ss << ",oplogKeyExtractionVersion="
+           << static_cast<int>(oploghack::kCurrentOplogKeyVersion);
     }
     ss << ")";
 

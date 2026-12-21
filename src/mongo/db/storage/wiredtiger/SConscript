@@ -41,6 +41,7 @@ if wiredtiger:
             'wiredtiger_index.cpp',
             'wiredtiger_kv_engine.cpp',
             'wiredtiger_oplog_manager.cpp',
+            'wiredtiger_oplog_migration.cpp',
             'wiredtiger_prepare_conflict.cpp',
             'wiredtiger_record_store.cpp',
             'wiredtiger_recovery_unit.cpp',
@@ -177,6 +178,16 @@ if wiredtiger:
             '$BUILD_DIR/mongo/db/storage/kv/kv_engine_core',
             '$BUILD_DIR/mongo/db/storage/sorted_data_interface_test_harness',
             'storage_wiredtiger_mock',
+        ],
+    )
+
+    wtEnv.CppUnitTest(
+        target='storage_wiredtiger_oplog_migration_test',
+        source=[
+            'wiredtiger_oplog_migration_test.cpp',
+        ],
+        LIBDEPS=[
+            'storage_wiredtiger_core',
         ],
     )
 

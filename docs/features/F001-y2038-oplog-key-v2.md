@@ -8,7 +8,7 @@ created: 2026-12-22
 
 # F001: Y2038 Oplog Key v2（切片 3：迁移状态机设计）
 
-> Status: design-review | Owner: 宪宪_claude (cat-g52n4uq6) | Reviewer: 宪宪_review (cat-h4330yzw)
+> Status: design approved（round 1：D1/D2 + N1~N5 已并入本稿，随码交付）| Owner: 宪宪_claude (cat-g52n4uq6) | Reviewer: 宪宪_review (cat-h4330yzw)
 > 分支 `feature/y2038-oplog-key-v2`，HEAD `73d74de3`
 
 ## Why
@@ -30,7 +30,9 @@ created: 2026-12-22
   session；oplog journal 线程未启动。
 - **一致性证明**：迁移窗口内不存在任何并发读写者 → 无需锁、无需 snapshot 协议，
   "v1→v2 转换期间读写一致性"按构造成立。
-- `--repair` 模式跳过迁移（salvage 语义独立，不与之交互）。
+- `--repair` 模式跳过迁移（salvage 语义独立，不与之交互）；`_readOnly` 跳过迁移——只读连接上
+  create/drop/rename 必失败、节点起不来（评审 D2）；`_ephemeral` 同跳（无持久表可迁）。
+  三者在挂点处一并门控。
 
 ### 2. 状态检测（state resolver）
 
@@ -54,37 +56,46 @@ v1.2 规则"final 缺失且无 temp → fassert"**误伤全新 dbpath**（新部
 | S2 | final 缺失 + temp 存在 | 校验 temp marker=2 → 直接完成 rename → S3（drop 后 rename 前崩溃） |
 | S3 | final=v2 | 残留 temp 则 drop（v2 已上线后的垃圾）；否则跳过 |
 | X | catalog 原始扫描发现 `local.oplog.rs` 的 ns 条目但无任何 marker 表 | invariant fail（catalog 与 WT 不一致，fail-closed——v1.2 fassert 规则的正确收窄形） |
+| 孤儿 | marker 表存在但 catalog 无 `local.oplog.rs` 条目 | 跳过（不迁不删，severe 日志；评审 N2） |
 
 ### 4. 迁移执行与崩溃窗口
 
 单 session 串行执行：
 
-1. **磁盘预检**：`File::freeSpace`（参照 `repl/oplog.cpp:589`）≥ 2× final 表 `.wt` 物理占用。
-   不足 → **软拒绝**：severe 日志 + startupWarning，v1 继续服务（=升级前原行为，2038 前无损），
-   下次启动自动重试（约束①语义）。
+1. **磁盘预检**：`File::freeSpace`（参照 `repl/oplog.cpp:589`）≥ **3×** final 表 `.wt` 物理占用
+   （staging 副本 + journal 增长 ≈1×——D1 修订后 staging 保持 logged，评审 N4——+ 余量）。
+   不足 → **软拒绝**：severe 日志（本树无 startup_warning 机制，落地为 severe 日志），
+   v1 继续服务（=升级前原行为，2038 前无损），下次启动自动重试（约束①语义）。
 2. **用户索引守卫**：catalog 表原始读（ns→ident 映射存于一张 WT 表，条目 BSON 格式稳定
    `{ns, ident}`，`kv_catalog.cpp:370-372` 已核实；catalog 表 ident 名实现期坐实，见 OQ-4）。
    发现 `local.oplog.rs.` 前缀的非本体条目（用户索引）→ 软拒绝同上。依据：索引条目内嵌
    v1 RecordId，迁移后全部失效（评审 v1.1 补充项）。
 3. **建 temp**：复制 final 的 WT metadata **原始 config 串**，仅替换
-   `oplogKeyExtractionVersion=1` → `=2`——保证等价配置（评审核过的 `__rename_table`
-   前提：temp 表用等价配置建，capped/app_metadata/type 随元数据整体迁移）。
-   日志决策见 OQ-2。
+   `oplogKeyExtractionVersion=1` → `=2`，**不碰 `log=`**（评审 D1【Critical】：WT rename 把
+   config 串原样搬到新 URI，而 `generateCreateString:613-618` 把 `log=(enabled=…)` 写进表
+   config、`useTableLogging` 三条路径对 oplog 恒 true——temp 带 `log=(enabled=false)` 过
+   rename 就是生产 oplog 的持久性回归。"等价配置"承诺由 AC-M5 执行）。
+   `log=(enabled=false)` 加速方案整体废弃；`WiredTigerUtil::setTableLogging`
+   （`wiredtiger_util.cpp:550`）若能在 rename 前安全翻回，加速可追回——留作后续调优，本版不做。
 4. **拷贝**：final forward cursor（v1 既有条目 secs<2³¹ 恒为正 → 有符号序 ≡ optime 序 →
-   temp 可用 `bulk` cursor）；逐条 `oplogKeyToOptime(id, kV1)` → `keyForOptime(optime, kV2)`，
-   两个 `StatusWith` 一律 `invariantOK`（N2，`assert_util.h:458`）；value 原样拷贝（编码只作用于
-   key，BSON 不动）。解码失败 = 数据损坏 → abort 迁移 + drop temp + 软拒绝（**绝不猜编码**，
-   与 39998 闸同一 fail-closed 原则）。
-5. **checkpoint 屏障**：对 temp 表 checkpoint（`target=(table:...)`；支持性见 OQ-2，
-   回退 = temp 表 `log=(enabled=true)`）。
+   temp 可用 `bulk` cursor）；逐条先显式查 `repr >= 0`（评审 N1：`oplogKeyToOptime` 内部
+   `invariant(repr >= 0)`——裸解码遇负 key 会崩进程且 temp 来不及 drop → 重启 S1 → 再崩
+   **崩溃循环**；显式检查 → abort + drop temp + 软拒绝），再 `oplogKeyToOptime(id, kV1)` →
+   `keyForOptime(optime, kV2)`（`StatusWith` 一律 `invariantOK`，`assert_util.h:458`）；
+   `dassert(extractKey(value, kV2) == 重编码 key)` 交叉验证 key 与文档自身 `ts` 字段
+   （评审 N5，零成本保险）；value 原样拷贝（编码只作用于 key，BSON 不动）。
+   损坏即软拒绝，**绝不猜编码**（与 39998 闸同一 fail-closed 原则）。
+5. **持久化屏障**：`session->log_flush("sync=on")`（树内先例
+   `wiredtiger_session_cache.cpp:290`；全表 checkpoint 为后备）——staging 保持 logged，
+   一次 sync 使全部 auto-commit 插入落 journal，即 S2 承重墙的成立条件。
 6. **drop final**（remove_files=true）→ 7. **rename** temp → final 原 URI（ident 保持 →
    catalog 映射、SizeStorer 条目全部继续有效）。
 
 | 崩溃窗口 | 落点态 | 重启行为 |
 |---|---|---|
 | W1 拷贝中 | S1 | drop temp 重来 |
-| W2 拷贝完、checkpoint 前 | S1 | 同上 |
-| W3 checkpoint 后、drop 前 | S1 | 同上（浪费一次拷贝，正确性无损） |
+| W2 拷贝完、屏障前 | S1 | 同上 |
+| W3 屏障后、drop 前 | S1 | 同上（浪费一次拷贝，正确性无损） |
 | W4 drop 后、rename 前 | S2 | 直接完成 rename |
 | W5 rename 完 | S3 | 跳过 |
 | W6 rename 元数据 vs 文件搬迁间 | 无中间态（WT meta-track 单 rename 原子，评审 v1.1 已核 `__wt_meta_track`） | 落 W4 或 W5 |
@@ -95,7 +106,8 @@ rename 后数据完整。这是全状态机的数据安全不变量。
 ### 5. v2 建表触发（评审焦点①）
 
 - `generateCreateString:606-608` oplog 分支由写 `=1` 改为写 `=2`（切片 2 复审确认
-  "仍写 =1 预期，是切片 3 的输入"）。
+  "仍写 =1 预期，是切片 3 的输入"；常量 `oploghack::kCurrentOplogKeyVersion` 单点定义于
+  `oplog_hack.h`，建表与迁移 staging 共用）。
 - **决策：不加开关参数，版本即策略**——新部署与 initial sync 兜底建表
   （`initial_syncer.cpp:611`）一律 v2。约束①字面执行；无配置面 = 无混合状态要测。
 - **跨版本安全性**：表编码是**每节点本地**属性。滚动升级中旧二进制节点自己的表是 v1
@@ -115,19 +127,22 @@ rename 后数据完整。这是全状态机的数据安全不变量。
 
 ## Acceptance Criteria
 
-- [ ] AC-M1 rename 使用唯一性：模式 `->rename\(` 限定迁移文件，HEAD 计数 = 1 处（temp→final）。
-      **P1 口径说明**：新增型 AC 的 baseline 天然 = 0，不能证明探测器活；按 P1 精神改用
-      **合成对照**（对模式喂一个树内已知匹配行，必须命中），随码交付。
+- [ ] AC-M1 WT 层 rename 使用唯一性：模式 `->rename\(` 限定迁移文件，HEAD 计数 = **2 处**
+      （S0/S1 初始 rename + S2 完成态补 rename）；WT 层无其他使用点。阳性对照：baseline
+      `bed8bd91` 同模式在 `jstests.cpp`/`engine.cpp` 有非 WT 同形命中（>0，探测器活）。
 - [ ] AC-M2 建表版本单点：`oplogKeyExtractionVersion=` 写点恰 1 处且值为 2；
       对照 baseline `bed8bd91` 计数 >0（=1 时代）。
 - [ ] AC-M3 无新增 v1 硬编码：复用 AC1-A/AC1-B，HEAD 1 注释 / 0，
       对照 baseline `bed8bd91` 8 / 1。
 - [ ] AC-M4 include 扫描：新触碰文件逐文件计数（切片 2 AC4 方法论，含假阳性定性）。
+- [ ] AC-M5 等价配置（评审 D1）：迁移后 final 的 WT config 串 == 迁移前 config 串，
+      唯 `oplogKeyExtractionVersion` 不同（harness 读 `metadata:` 前后对比）。
 - [ ] WT 级测试：`generateCreateString` 建的 v2 表 → 打开 RS 后 `oplogKeyVersion()==kV2`；
       v1 表 → kV1（评审清单项 2）。
-- [ ] 状态机矩阵 T1~T8：NOOP（全新 dbpath）/ S0 happy（v1→v2，N 条记录 key 重编码、
-      value 逐字节相同）/ S1（残留 temp）/ S2（drop final 模拟）/ S3+残留 / 磁盘守卫 /
-      索引守卫 / 损坏 key abort。
+- [ ] 状态机矩阵（落码实现为 10 例）：NOOP（全新 dbpath）/ S0 happy（v1→v2，key 重编码、
+      value 逐字节相同、AC-M5）/ S1（残留 temp）/ S2（drop final 模拟）/ S3+残留 /
+      孤儿跳过（N2）/ 索引守卫 / 负 key 软拒绝（N1）/ catalog 有 oplog 无 marker 拒启（X）/
+      异物 staging 拒启（39993）。磁盘守卫依赖宿主空间，代码评审覆盖。
 
 ## Dependencies
 
@@ -137,8 +152,8 @@ rename 后数据完整。这是全状态机的数据安全不变量。
 
 ## Risk
 
-- **R-A**：WT `checkpoint(target=)` 版本支持性未验证 → OQ-2 有回退路
-  （temp `log=(enabled=true)`，时长估算曲线本就按含 journal 放大计算）。
+- **R-A（已消解）**：原 `checkpoint(target=)` 支持性风险随 D1 修订消失（staging 恒 logged，
+  屏障改 `log_flush("sync=on")`，树内已有先例）。
 - **R-B**：catalog 原始读与 catalog 内部格式耦合——同 binary 内耦合，可接受；
   条目格式 `:370-372` 已核。
 - **R-C**：软拒绝长期滞留（守卫不过 → 永远 v1）→ severe 日志 + startupWarning +
@@ -149,8 +164,17 @@ rename 后数据完整。这是全状态机的数据安全不变量。
 
 - **OQ-1（co-creator）**：v2→v1 降级迁移是否入范围？推荐不入（状态机前向单向）；
   发布说明标注"迁移后降级：旧版本对 v2 表 fassert 39998 拒启"。
-- **OQ-2**：WT `checkpoint(target=)` 支持性实现期验证；回退 = temp 表 log=(enabled=true)。
-- **OQ-3**：marker 扫描发现 >1 张 final 表即 invariant fail 是否过严？（预期单节点仅
-  `local.oplog.rs` 一张；多张 = 未知形态，宁可拒启）
-- **OQ-4**：catalog 表 ident 名与原始打开方式，实现期坐实（`kv_catalog.cpp:318` 构造器
-  已看，RS 由 storage engine init 传入）。
+- **OQ-2（已消解）**：D1 修订落地——staging 恒继承 final config（含 `log=(enabled=true)`），
+  `log=(enabled=false)` 加速废弃；见 §4.3。
+- **OQ-3（已采纳 N3）**：多张 marker 表 → 拒启（fassert 39991），报错列出全部 marker URI
+  （含遗留 `local.oplog.$main` 的命中情形）。
+- **OQ-4（已坐实）**：catalog 表 = `table:_mdb_catalog`（`kv_storage_engine.cpp:56` 固定
+  字符串），KV 层原始 cursor 直接可开；条目 `{ns, ident}` 格式已核（`kv_catalog.cpp:370-372`）。
+
+## 修订记录
+
+- **2026-12-22 round 1（评审 @宪宪_review）**：D1（staging 恒继承 final config，删
+  `log=(enabled=false)` 加速，屏障改 `log_flush("sync=on")`，新增 AC-M5）+ D2（`_readOnly`
+  跳过）落稿；N1（负 key 显式检查防崩溃循环）/ N2（孤儿态）/ N3（拒启报错列全 URI）/
+  N4（磁盘预检升 3×）/ N5（`dassert` 交叉验证）随稿并入。startupWarning 落地为 severe
+  日志（本树无 startup_warning 机制）。

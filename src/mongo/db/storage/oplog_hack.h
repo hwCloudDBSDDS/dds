@@ -68,6 +68,14 @@ enum class OplogKeyVersion : int { kV1 = 1, kV2 = 2 };
 constexpr uint32_t kV2MaxSecs = 0xFFFFFFFEu;
 
 /**
+ * The encoding assigned to newly created oplog tables (generateCreateString) and to the
+ * staging table built by the startup migration. The version policy is baked into the
+ * release -- there is no server parameter (constraint 1: upgrades migrate automatically);
+ * see docs/features/F001-y2038-oplog-key-v2.md, slice 3.
+ */
+constexpr OplogKeyVersion kCurrentOplogKeyVersion = OplogKeyVersion::kV2;
+
+/**
  * Converts Timestamp to a RecordId in an unspecified manor that is safe to use as the key to
  * in a RecordStore.
  */
