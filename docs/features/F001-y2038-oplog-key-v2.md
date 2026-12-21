@@ -8,8 +8,8 @@ created: 2026-12-22
 
 # F001: Y2038 Oplog Key v2（切片 3：迁移状态机设计）
 
-> Status: design approved（round 2：落码 `13793497` 复审退回项 C1~C3/M1~M3/m1~m3 修订已并入本稿，随 fixup 交付）| Owner: 宪宪_claude (cat-g52n4uq6) | Reviewer: 宪宪_review (cat-h4330yzw)
-> 分支 `feature/y2038-oplog-key-v2`，落码 `13793497`，round 2 fixup 紧随其后
+> Status: **slice 3 关闭**（round 3 复审放行 9/9；fixup 现 HEAD `d203e541`）；slice 4 时钟天花板接线随稿 | Owner: 宪宪_claude (cat-g52n4uq6) | Reviewer: 宪宪_review (cat-h4330yzw)
+> 分支 `feature/y2038-oplog-key-v2`；全分支 author 已重写为 DutXxw（SHA 映射见修订记录 round 3）
 
 ## Why
 
@@ -110,17 +110,25 @@ v1.2 规则"final 缺失且无 temp → fassert"**误伤全新 dbpath**（新部
 6. **drop final**（remove_files=true）→ 7. **rename** temp → final 原 URI（ident 保持 →
    catalog 映射、SizeStorer 条目全部继续有效）。
 
-| 崩溃窗口 | 落点态 | 重启行为 |
-|---|---|---|
-| W1 拷贝中 | S1 | drop temp 重来 |
-| W2 拷贝完、屏障前 | S1 | 同上 |
-| W3 屏障后、drop 前 | S1 | 同上（浪费一次拷贝，正确性无损） |
-| W4 drop 后、rename 前 | S2 | 直接完成 rename |
-| W5 rename 完 | S3 | 跳过 |
-| W6 rename 元数据 vs 文件搬迁间 | 无中间态（WT meta-track 单 rename 原子，评审 v1.1 已核 `__wt_meta_track`） | 落 W4 或 W5 |
+| 崩溃窗口 | 落点态 | 重启行为 | journal 关闭的残余窗口（评审 m4） |
+|---|---|---|---|
+| W1 拷贝中 | S1 | drop temp 重来 | `create staging` 未 checkpoint 即崩 → 孤儿 `oplog_migration_v2_staging.wt.N`（WT `block_open.c:38-59` 对 EEXIST rename-aside 让路，非崩溃循环；磁盘泄漏，接受） |
+| W2 拷贝完、屏障前 | S1 | 同上 | staging 数据页未入任何 checkpoint，残余同 W1 |
+| W3 屏障后、drop 前 | S1 | 同上（浪费一次拷贝，正确性无损） | 无额外残余 |
+| W4 drop 后、rename 前 | S2 | 直接完成 rename | drop/rename 元数据在 checkpoint#2 前不落盘；窗口内崩溃可回到引用已删 `.wt` 的元数据态 → 重启 open ENOENT 循环 |
+| W5 rename 完 | S3 | 跳过 | checkpoint#2 前崩溃 → rename 回滚，重启按 S1 重做（v1 数据仍在，正确性无损） |
+| W6 rename 元数据 vs 文件搬迁间 | 无中间态（WT meta-track 单 rename 原子，评审 v1.1 已核 `__wt_meta_track`） | 落 W4 或 W5 | 同左 |
 
 **承重墙**：drop final 只发生在 temp checkpoint 成功之后 ⇒ 到达 S2 必然 temp 完整持久 ⇒
 rename 后数据完整。这是全状态机的数据安全不变量。
+
+**m4 补注（journal 关闭，round 3 评审）**：上表"重启行为"以 journal 开启为前提（DDL 经
+journal 即时持久）。`journal.enabled=false` 时 drop/rename/abortCopy 清理 drop 的元数据要
+到下一次 checkpoint 才落盘：rename 后补的 checkpoint#2 把不一致窗口从"至下次周期
+checkpoint（~60s）"缩到毫秒级，但**没有关闭**——W4/W5 与 abortCopy 的 drop 在
+checkpoint#2 前崩溃仍可能留下引用已删 `.wt` 的元数据 → 重启 open ENOENT 循环。这是
+journal 关闭下任何 DDL 的固有性质（MongoDB 自身 drop/renameCollection 同样暴露），不属
+本模块可修；运维含义进发布说明。
 
 ### 5. v2 建表触发（评审焦点①）
 
@@ -143,6 +151,56 @@ rename 后数据完整。这是全状态机的数据安全不变量。
 - **可见性 ULL / `_oplogMaxAtStartup`**：启动时从表重算（`oplog_manager.cpp:69` 路径，
   切片 2 已版本化）。
 - **capped 配置**：由 catalog CollectionOptions 驱动，WT 表配置随元数据整体迁移。
+
+## Slice 4：时钟天花板接线（2026-12-22 随稿）
+
+切片 1 的策略默认值 `_maxSupportedSecs = kMaxSignedInt`（2038 上限，保护 v1 表）在本地
+oplog 表确认为 v2 后抬升：
+
+- **static_assert 接线**（切片 1 既有约定）：`oplog.cpp`——唯一同时消费
+  `oploghack::kV2MaxSecs` 与 `LogicalClock::kMaxUnsignedSecs` 的 TU，编译期钉死等宽。
+- **抬升点**：`raiseLogicalClockCeilingForV2Oplog`（`oplog.cpp` 匿名 ns）读**已打开**
+  record store 的 `oplogKeyVersion()`（与 39998 闸同一事实源），kV2 →
+  `setMaxSupportedSecs(kMaxUnsignedSecs)`。调用点恰 2 处：
+  1. `createOplog` 既有表路径——`acquireOplogCollectionForLogging` 之后、
+     `initTimestampFromOplog` 回放之前（replset 与 standalone 共用此函数；
+     `ReplicationCoordinatorExternalStateImpl:407` / `StorageInterfaceImpl:378` /
+     `initial_syncer:611` 全部经此）；
+  2. 新建表路径——createCollection 提交后（新表必为 v2）。
+- **保持保守的情形（=升级前行为，无损）**：v1 表（迁移软拒绝：磁盘不足/索引守卫/负
+  key）→ 不抬升，40482/40483 闸维持；非 WT 引擎（`oplogKeyVersion()` 默认 kV1）→ 不抬升。
+- **时序不变量**：抬升必须先于 oplog 尾部进 clock（`initTimestampFromOplog` →
+  `setClusterTimeFromTrustedSource` 的 40483）与任何复制 advanceClusterTime——否则
+  2038+ 尾部会在抬升前触发 40483 拒启。两调用点均满足。
+- **测试钉码**（评审 m5）：`FassertsWhenCatalogOplogHasNoMarker` → 39992、
+  `FassertsOnUnknownMarkerVersion` → 39992、`FassertsOnForeignStaging` → 39993
+  （按实码落点：X 态 `wiredtiger_oplog_migration.cpp:497` 与未知版本 `:505` 都是 39992；
+  `39990` 是 catalog 表整体缺失分支 `:428`，上述三测试未覆盖）。观察项：39990/39991
+  有码无测，是否补测由下轮评审裁定，不扩本稿 scope。
+
+### 外部条件清单（slice 4"完成"声明与 merge 的前置，P5）
+
+1. **测试二进制执行**（结构级验证不替代运行时，评审 round 3 指定）：
+   ```
+   scons build/optimal/mongo/db/storage/wiredtiger/storage_wiredtiger_oplog_migration_test \
+               mongo/db/storage/oplog_hack_test mongo/db/logical_clock_test
+   build/optimal/mongo/db/storage/wiredtiger/storage_wiredtiger_oplog_migration_test
+   ```
+   重点：T2 config 串回环、logged 表上 bulk 游标能否打开、T7/T11 断言方向。
+2. **mongod 级 kill -9 崩溃测试**：W1~W6 逐窗口真实复现（round 2 评审 m2 遗留，
+   in-process 测试无法替代 kill -9 的持久化语义）。
+3. **OQ-1（co-creator）**：v2→v1 降级迁移是否入范围——slice 4 交付时一并上浮。
+
+AC-S4（随稿新增）：
+
+- [ ] AC-S4-1 static_assert 等宽钉死在 `oplog.cpp`（编译期成立即过；两常量分属
+      storage/db 两目录、本 TU 为唯一双头文件消费点的标注已在注释）。
+- [ ] AC-S4-2 `raiseLogicalClockCeilingForV2Oplog` 调用点恰 2 处，均在 clock 回放/advance
+      之前；v1 表与非 WT 引擎路径不抬升。
+- [ ] AC-S4-3 三处 fail-closed 测试钉码 39992/39992/39993（`ASSERT_THROWS_CODE`，
+      `unittest.h:138`）。
+- [ ] AC-S4-4 include 扫描：`oplog.cpp` 新增 `oplog_hack.h` 1 处；`getRecordStore()`
+      使用有树内先例（`oplog.cpp:167`，record_store.h 传递可见）。
 
 ## Acceptance Criteria
 
@@ -170,7 +228,8 @@ rename 后数据完整。这是全状态机的数据安全不变量。
 
 - 切片 1 编码权威（`oplog_hack.h` kV1/kV2、`kV2MaxSecs`）——已合。
 - 切片 2 分派层（`loadOplogKeyVersion` 39998 闸、双向 helper）——已合。
-- `kV2MaxSecs == kMaxUnsignedSecs` static_assert 留切片 4 接线处（既有约定，不进本 slice）。
+- `kV2MaxSecs == kMaxUnsignedSecs` static_assert —— 已于 slice 4 接线（`oplog.cpp`，
+  双常量的唯一同 TU）。
 
 ## Risk
 
@@ -212,3 +271,14 @@ rename 后数据完整。这是全状态机的数据安全不变量。
   fail-closed 码统一 `msgasserted`（带消息、`DBException` 可被测试断言，`fassertFailed`
   是 `std::abort()`）；m1 重编码失败并入 `abortCopy` 共用清理路径；m2 T4 如实标注覆盖
   范围；m3 feature-doc 注释修正（`ns` 故意带 null 值，`kv_catalog.cpp:290-291`）。
+- **2026-12-22 round 3（slice 3 复审放行 + slice 4 接线 @宪宪_claude，随稿）**：fixup 复审
+  9/9 关闭（C1~C3/M1~M3/m1~m3 ✓），reviewer 另对 WT 源码坐实 N-a（`__wt_bulk_wrapup
+  :3936-3939` 显式标脏 → 默认 checkpoint 不跳过 bulk 树，C2 屏障承重成立）与 N-b
+  （`block_open.c:38-59` EEXIST rename-aside → 无崩溃循环，孤儿 `.wt.N` 接受）；m4 W 表
+  加"journal 关闭"列、m5 测试钉码随稿落地。同日全分支 author 重写（co-creator 指令，
+  CatG52n4uq6-GLM-5.3-flash → DutXxw <1770947152@qq.com>）：9 commit 前向重放，树内容
+  不变（本文档 7 行 SHA 引用随改重映射），消息/文档旧 SHA 零残留，日期保留；映射：
+  619e41bd→bed8bd91 / 18c00f4d→d54051ce / c395a936→03eb985d / 8e803517→c2f64fa7 /
+  01e11059→984fb575 / b64619d3→73d74de3 / d34f7d67→4b7cfdb8 / 5b00fee5→13793497 /
+  5dfe81b3→d203e541。报告用语更正：本树无 `MsgAssertionException`，实际类型
+  `error_details::NonspecificAssertionException`（评审 round 3 更正）。

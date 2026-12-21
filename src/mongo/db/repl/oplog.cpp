@@ -85,6 +85,7 @@
 #include "mongo/db/service_context.h"
 #include "mongo/db/session_catalog.h"
 #include "mongo/db/stats/counters.h"
+#include "mongo/db/storage/oplog_hack.h"
 #include "mongo/db/storage/storage_engine.h"
 #include "mongo/db/storage/storage_options.h"
 #include "mongo/platform/random.h"
@@ -599,6 +600,34 @@ long long getNewOplogSizeBytes(OperationContext* opCtx, const ReplSettings& repl
 #endif
 }
 
+// The v2 key encoding and the clock ceiling are defined in different directories (storage
+// vs db); pin their equality at the wiring site -- this translation unit is the one that
+// consumes both constants (see oplog_hack.h, kV2MaxSecs).
+static_assert(oploghack::kV2MaxSecs == LogicalClock::kMaxUnsignedSecs,
+              "oplog key encoding v2 must be exactly as wide as the logical clock ceiling");
+
+/**
+ * Widens the logical clock's seconds ceiling from the v1 range (kMaxSignedInt, 2038) to the
+ * full unsigned range once the local oplog table is confirmed (or freshly created) with key
+ * encoding v2. Times beyond the v1 range cannot be keyed by a v1-encoded oplog table, so the
+ * ceiling must stay conservative until the table is known-v2 -- and it must widen before the
+ * oplog tail is replayed into the clock (initTimestampFromOplog) or replication advances
+ * cluster time, or a 2038+ tail would abort startup at 40483.
+ *
+ * Reads the opened record store's actual key version, so the raise follows the same ground
+ * truth as the 39998 gate: a soft-refused migration (v1 left serving) keeps the conservative
+ * ceiling, and non-WiredTiger engines (default kV1) never raise.
+ */
+void raiseLogicalClockCeilingForV2Oplog(OperationContext* opCtx, Collection* oplogCollection) {
+    if (!oplogCollection ||
+        oplogCollection->getRecordStore()->oplogKeyVersion() !=
+            oploghack::OplogKeyVersion::kV2) {
+        return;
+    }
+    LogicalClock::get(opCtx->getServiceContext())
+        ->setMaxSupportedSecs(LogicalClock::kMaxUnsignedSecs);
+}
+
 }  // namespace
 
 void createOplog(OperationContext* opCtx, const std::string& oplogCollectionName, bool isReplSet) {
@@ -625,6 +654,8 @@ void createOplog(OperationContext* opCtx, const std::string& oplogCollectionName
             }
         }
         acquireOplogCollectionForLogging(opCtx);
+        // Widen the clock ceiling (v2 tables only) before the oplog tail reaches the clock.
+        raiseLogicalClockCeilingForV2Oplog(opCtx, collection);
         if (!isReplSet)
             initTimestampFromOplog(opCtx, oplogCollectionName);
         return;
@@ -650,6 +681,11 @@ void createOplog(OperationContext* opCtx, const std::string& oplogCollectionName
         }
         uow.commit();
     });
+
+    // A fresh table is created with the current encoding (v2); widen the clock ceiling
+    // before anything can replay or advance cluster time.
+    raiseLogicalClockCeilingForV2Oplog(opCtx,
+                                       ctx.db()->getCollection(opCtx, oplogCollectionName));
 
     /* sync here so we don't get any surprising lag later when we try to sync */
     StorageEngine* storageEngine = getGlobalServiceContext()->getStorageEngine();

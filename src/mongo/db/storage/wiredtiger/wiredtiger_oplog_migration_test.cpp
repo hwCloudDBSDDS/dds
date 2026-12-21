@@ -431,7 +431,7 @@ TEST(WiredTigerMigrationTest, FassertsWhenCatalogOplogHasNoMarker) {
     invariantWTOK(
         _session->create(_session, kFinalUri, "key_format=q,value_format=u,"));
 
-    ASSERT_THROWS(runMigration(), DBException);
+    ASSERT_THROWS_CODE(runMigration(), DBException, 39992);
 }
 
 // 39992: an unknown marker version is refused.
@@ -440,7 +440,7 @@ TEST(WiredTigerMigrationTest, FassertsOnUnknownMarkerVersion) {
     addCatalogEntry(kOplogNs, kFinalIdent);
     createTable(kFinalUri, 3);
 
-    ASSERT_THROWS(runMigration(), DBException);
+    ASSERT_THROWS_CODE(runMigration(), DBException, 39992);
 }
 
 // 39993: a table under the staging URI that does not carry the current marker version is
@@ -452,7 +452,7 @@ TEST(WiredTigerMigrationTest, FassertsOnForeignStaging) {
     insertEntry(kFinalUri, OplogKeyVersion::kV1, makeOplogTs(0), makeOplogDoc(makeOplogTs(0)));
     createTable(kStagingUri, 1);
 
-    ASSERT_THROWS(runMigration(), DBException);
+    ASSERT_THROWS_CODE(runMigration(), DBException, 39993);
 }
 
 }  // namespace
