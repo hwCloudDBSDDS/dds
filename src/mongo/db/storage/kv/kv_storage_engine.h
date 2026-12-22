@@ -114,6 +114,11 @@ public:
 
     virtual bool isEphemeral() const;
 
+    /**
+     * F001 slice 4: forwards to the wrapped KVEngine (see StorageEngine::oplogKeyVersion()).
+     */
+    oploghack::OplogKeyVersion oplogKeyVersion() const override;
+
     virtual Status repairRecordStore(OperationContext* opCtx, const std::string& ns);
 
     virtual void cleanShutdown();

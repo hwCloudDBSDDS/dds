@@ -33,6 +33,7 @@
 
 #include <cstring>
 
+#include "mongo/db/storage/oplog_hack.h"
 #include "mongo/db/storage/wiredtiger/wiredtiger_kv_engine.h"
 #include "mongo/db/storage/wiredtiger/wiredtiger_oplog_manager.h"
 #include "mongo/db/storage/wiredtiger/wiredtiger_util.h"
@@ -66,7 +67,8 @@ void WiredTigerOplogManager::start(OperationContext* opCtx,
         // event of a secondary crashing, replication recovery will truncate the oplog, resetting
         // visibility to the truncate point. In the event of a primary crashing, it will perform
         // rollback before servicing oplog reads.
-        auto oplogVisibility = Timestamp(_oplogMaxAtStartup.repr());
+        auto oplogVisibility = oploghack::oplogKeyToOptime(
+            _oplogMaxAtStartup, oplogRecordStore->oplogKeyVersion());
         setOplogReadTimestamp(oplogVisibility);
         LOG(1) << "Setting oplog visibility at startup. Val: " << oplogVisibility;
     } else {
@@ -144,8 +146,17 @@ void WiredTigerOplogManager::waitForAllEarlierOplogWritesToBeVisible(
         // currentLatestVisibleTimestamp might be Timestamp "1" if there are no oplog documents
         // inserted since the last mongod restart.  In this case, we need to simulate what timestamp
         // the last oplog document had when it was written, which is the _oplogMaxAtStartup value.
-        RecordId latestVisible =
-            std::max(RecordId(currentLatestVisibleTimestamp), _oplogMaxAtStartup);
+        // The visibility timestamp lives in Timestamp space (asULL); re-encode it into this
+        // table's oplog key space so the comparison below stays within one encoding. For v1
+        // tables this is identical to the previous RecordId(ull) reconstruction.
+        auto visibleKey = oploghack::keyForOptime(
+            Timestamp(currentLatestVisibleTimestamp), oplogRecordStore->oplogKeyVersion());
+        // Fail closed rather than fall back: reconstructing an out-of-range value with the raw
+        // v1 packing would decode on a v2 table to a ~doubled timestamp, releasing waiters before
+        // their oplog entries become visible. Values published here are LogicalClock-minted and
+        // in range for both encodings.
+        invariant(visibleKey.isOK());
+        RecordId latestVisible = std::max(visibleKey.getValue(), _oplogMaxAtStartup);
         if (latestVisible < waitingFor) {
             LOG(2) << "Operation is waiting for " << waitingFor << "; latestVisible is "
                    << currentLatestVisibleTimestamp << " oplogMaxAtStartup is "

@@ -381,6 +381,9 @@ void EphemeralForTestRecordStore::cappedDeleteAsNeeded_inlock(OperationContext* 
 
 StatusWith<RecordId> EphemeralForTestRecordStore::extractAndCheckLocForOplog(const char* data,
                                                                              int len) const {
+    // v1 only: this record store has no app_metadata to carry an oplog key encoding version,
+    // so record-store-level tests of the v2 encoding can only run against the WiredTiger
+    // harness.
     StatusWith<RecordId> status = oploghack::extractKey(data, len);
     if (!status.isOK())
         return status;

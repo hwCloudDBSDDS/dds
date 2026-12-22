@@ -28,6 +28,8 @@
 
 #pragma once
 
+#include <limits>
+
 #include "mongo/db/logical_time.h"
 #include "mongo/stdx/mutex.h"
 
@@ -47,6 +49,20 @@ public:
     static void set(ServiceContext* service, std::unique_ptr<LogicalClock> logicalClock);
 
     static const uint32_t kMaxSignedInt = ((1U << 31) - 1);
+
+    // Seconds ceiling for the v2 oplog-key encoding (full unsigned seconds, minus the final
+    // second). The -1 is load-bearing, but NOT because of RecordId::max() collision — v2 oplog
+    // keys never reach LLONG_MAX. The real invariant: reserveTicks() rolls seconds forward with
+    // an unsigned `getSecs() + 1`, and LogicalTime::addTicks is a plain uint64 add with no
+    // overflow check. If _clusterTime could reach (0xFFFFFFFF, k), that increment would wrap to
+    // Timestamp(0, 0) — a silently minted 1970 cluster time that sorts before every historical
+    // oplog entry. Capping at 0xFFFFFFFE guarantees the +1 cannot wrap, so the 40482 uassert
+    // sees the true overflow value and fails fast. Raised at startup once the local oplog table
+    // has been confirmed or migrated to encoding v2; see setMaxSupportedSecs().
+    static const uint32_t kMaxUnsignedSecs = 0xFFFFFFFEU;
+
+    static_assert(kMaxUnsignedSecs < std::numeric_limits<unsigned>::max(),
+                  "kMaxUnsignedSecs must leave headroom for the unsigned +1 in reserveTicks()");
 
     static constexpr Seconds kMaxAcceptableLogicalClockDriftSecs =
         Seconds(365 * 24 * 60 * 60);  // 1 year
@@ -89,6 +105,18 @@ public:
     void setClusterTimeFromTrustedSource(LogicalTime newTime);
 
     /**
+     * Raises the maximum cluster time seconds value this clock will mint or accept. Defaults to
+     * kMaxSignedInt (v1 oplog-key encoding semantics: 2038-01-19 ceiling). Must be raised only
+     * during startup, after the local oplog table has been confirmed or migrated to encoding v2,
+     * because oplog entries minted beyond the v1 range cannot be keyed by a v1-encoded oplog
+     * table. It must also run before the oplog tail is replayed into the clock
+     * (initTimestampFromOplog -> setClusterTimeFromTrustedSource): a node whose 2038+ tail was
+     * minted under v2 would otherwise abort at startup with 40483. Lowering the ceiling is
+     * rejected so that a running clock can never regress.
+     */
+    void setMaxSupportedSecs(uint32_t maxSecs);
+
+    /**
      * Returns true if the clock is enabled and can be used. Defaults to true.
      */
     bool isEnabled() const;
@@ -108,10 +136,11 @@ private:
 
     ServiceContext* const _service;
 
-    // The mutex protects _clusterTime and _isEnabled.
+    // The mutex protects _clusterTime, _isEnabled and _maxSupportedSecs.
     mutable stdx::mutex _mutex;
     LogicalTime _clusterTime;
     bool _isEnabled{true};
+    uint32_t _maxSupportedSecs{kMaxSignedInt};
 };
 
 }  // namespace mongo

@@ -124,6 +124,7 @@
 #include "mongo/db/stats/counters.h"
 #include "mongo/db/storage/encryption_hooks.h"
 #include "mongo/db/storage/mmap_v1/mmap_v1_options.h"
+#include "mongo/db/storage/oplog_hack.h"
 #include "mongo/db/storage/storage_engine.h"
 #include "mongo/db/storage/storage_engine_init.h"
 #include "mongo/db/storage/storage_options.h"
@@ -828,6 +829,21 @@ void setUpReplication(ServiceContext* serviceContext) {
 
     auto logicalClock = stdx::make_unique<LogicalClock>(serviceContext);
     LogicalClock::set(serviceContext, std::move(logicalClock));
+
+    // F001 slice 4: widen the clock's seconds ceiling to the full unsigned range when the
+    // local oplog table is (now) key-encoding v2. WiredTiger resolved the encoding during
+    // initializeStorageEngine -- before any clock existed -- so this is the first point
+    // where both facts are available, and everything that can ingest a 2038+ time into the
+    // clock (replica set recovery, advanceClusterTime, oplog minting) runs below. A plain
+    // restart never reaches repl::createOplog, so the engine-resolved encoding is the only
+    // signal here; engines without an opinion report v1 and the ceiling stays at the
+    // conservative 2038 value.
+    if (auto* const storageEngine = serviceContext->getStorageEngine()) {
+        if (storageEngine->oplogKeyVersion() == oploghack::OplogKeyVersion::kV2) {
+            LogicalClock::get(serviceContext)
+                ->setMaxSupportedSecs(LogicalClock::kMaxUnsignedSecs);
+        }
+    }
 
     auto replCoord = stdx::make_unique<repl::ReplicationCoordinatorImpl>(
         serviceContext,

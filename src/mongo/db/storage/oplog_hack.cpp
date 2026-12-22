@@ -27,20 +27,31 @@
  *    it in the license file.
  */
 
-#define MONGO_LOG_DEFAULT_COMPONENT ::mongo::logger::LogComponent::kStorage
-
 #include "mongo/db/storage/oplog_hack.h"
 
+#include <cmath>
 #include <limits>
 
 #include "mongo/bson/bson_validate.h"
 #include "mongo/bson/timestamp.h"
 #include "mongo/db/jsobj.h"
 #include "mongo/db/record_id.h"
+#include "mongo/util/assert_util.h"
 #include "mongo/util/debug_util.h"
+#include "mongo/util/mongoutils/str.h"
 
 namespace mongo {
 namespace oploghack {
+
+namespace {
+
+RecordId makeOplogKeyV2(uint32_t secs, uint32_t inc) {
+    invariant(inc <= uint32_t(std::numeric_limits<int32_t>::max()));
+    // The invariant above already bounds inc to 31 bits, so no mask is needed here.
+    return RecordId(static_cast<int64_t>((uint64_t(secs) << 31) | inc));
+}
+
+}  // namespace
 
 StatusWith<RecordId> keyForOptime(const Timestamp& opTime) {
     // Make sure secs and inc wouldn't be negative if treated as signed. This ensures that they
@@ -61,10 +72,100 @@ StatusWith<RecordId> keyForOptime(const Timestamp& opTime) {
     return StatusWith<RecordId>(out);
 }
 
+StatusWith<RecordId> keyForOptime(const Timestamp& opTime, OplogKeyVersion version) {
+    switch (version) {
+        case OplogKeyVersion::kV1:
+            // v1 keeps the upstream packing and its INT32_MAX secs ceiling verbatim.
+            return keyForOptime(opTime);
+        case OplogKeyVersion::kV2:
+            break;
+        default:
+            return StatusWith<RecordId>(
+                ErrorCodes::BadValue,
+                str::stream() << "Unsupported oplog key encoding version: "
+                              << static_cast<int>(version));
+    }
+
+    // v2 carries inc in 31 bits; the LogicalClock rolls seconds forward before inc overflows.
+    if (opTime.getInc() > uint32_t(std::numeric_limits<int32_t>::max()))
+        return StatusWith<RecordId>(ErrorCodes::BadValue, "ts inc too high");
+
+    // The encoding must be exactly as wide as the clock: kV2MaxSecs equals
+    // LogicalClock::kMaxUnsignedSecs, so v2 never accepts a second the clock refuses to mint.
+    if (opTime.getSecs() > kV2MaxSecs)
+        return StatusWith<RecordId>(ErrorCodes::BadValue, "ts secs too high");
+
+    const RecordId out = makeOplogKeyV2(opTime.getSecs(), opTime.getInc());
+    if (out <= RecordId::min())
+        return StatusWith<RecordId>(ErrorCodes::BadValue, "ts too low");
+    // Defensive only: v2 keys are non-negative and top out at 0x7FFFFFFF_7FFFFFFF, far below
+    // RecordId::max() (LLONG_MAX), so this bound is unreachable in v2. Kept symmetric with v1.
+    if (out >= RecordId::max())
+        return StatusWith<RecordId>(ErrorCodes::BadValue, "ts too high");
+
+    return StatusWith<RecordId>(out);
+}
+
+Timestamp oplogKeyToOptime(RecordId key, OplogKeyVersion version) {
+    // Every v1/v2 key is non-negative; a negative repr means a Null/Invalid RecordId or an
+    // uninitialized cursor value reached here, which is a caller bug.
+    invariant(key.repr() >= 0);
+    const uint64_t repr = static_cast<uint64_t>(key.repr());
+    switch (version) {
+        case OplogKeyVersion::kV1:
+            return Timestamp(static_cast<uint32_t>(repr >> 32), static_cast<uint32_t>(repr));
+        case OplogKeyVersion::kV2:
+            return Timestamp(static_cast<uint32_t>(repr >> 31),
+                             static_cast<uint32_t>(repr & 0x7FFFFFFFu));
+    }
+
+    // Thrown, not fassert: fassert aborts in this tree, and an unknown encoding version must
+    // stay a catchable, testable error.
+    uassert(40801,
+            str::stream() << "Unknown oplog key encoding version: " << static_cast<int>(version),
+            false);
+}
+
+OplogKeyVersion parseOplogKeyExtractionVersion(const BSONObj& appMetadata) {
+    // Fail closed on a missing or non-numeric field: a missing field yields an eoo() element,
+    // which is not a number. Thrown, not fassert: in the record store constructor this
+    // surfaces as a clean startup failure instead of an abort, with the fork's
+    // ops-recognized 39998 code preserved.
+    const BSONElement elem = appMetadata["oplogKeyExtractionVersion"];
+    if (!elem.isNumber())
+        uassert(39998,
+                "oplog table app_metadata has no numeric oplogKeyExtractionVersion field",
+                false);
+
+    // safeNumberLong() would silently truncate a fractional double into a supported version;
+    // refuse it before the conversion.
+    if (elem.type() == NumberDouble) {
+        const double asDouble = elem.numberDouble();
+        uassert(40804,
+                str::stream() << "oplogKeyExtractionVersion must be a whole number, got "
+                              << asDouble,
+                asDouble == std::floor(asDouble));
+    }
+
+    const long long version = elem.safeNumberLong();
+    if (version == static_cast<long long>(OplogKeyVersion::kV1))
+        return OplogKeyVersion::kV1;
+    if (version == static_cast<long long>(OplogKeyVersion::kV2))
+        return OplogKeyVersion::kV2;
+
+    uassert(40804,
+            str::stream() << "Unsupported oplogKeyExtractionVersion: " << version,
+            false);
+}
+
 /**
  * data and len must be the arguments from RecordStore::insert() on an oplog collection.
  */
 StatusWith<RecordId> extractKey(const char* data, int len) {
+    return extractKey(data, len, OplogKeyVersion::kV1);
+}
+
+StatusWith<RecordId> extractKey(const char* data, int len, OplogKeyVersion version) {
     // Use the latest BSON validation version. Oplog entries are allowed to contain decimal data
     // even if decimal is disabled.
     DEV invariant(validateBSON(data, len, BSONVersion::kLatest).isOK());
@@ -76,7 +177,7 @@ StatusWith<RecordId> extractKey(const char* data, int len) {
     if (elem.type() != bsonTimestamp)
         return StatusWith<RecordId>(ErrorCodes::BadValue, "ts must be a Timestamp");
 
-    return keyForOptime(elem.timestamp());
+    return keyForOptime(elem.timestamp(), version);
 }
 
 }  // namespace oploghack
